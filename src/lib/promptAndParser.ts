@@ -379,6 +379,72 @@ function repairLlmJson(jsonText: string): string {
   return out;
 }
 
+/**
+ * Last-resort recovery for TRUNCATED JSON (e.g. a reasoning model that hit a
+ * token cap mid-array). Scans for top-level `{...}` question objects with
+ * balanced braces (respecting strings) and returns them as a valid array.
+ * Returns null if nothing complete can be salvaged.
+ */
+function salvageQuestionsFromTruncated(text: string): unknown[] | null {
+  const candidates: string[] = [];
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  const starts: number[] = [];
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '{') {
+      starts.push(i);
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      const s = starts.pop();
+      if (s !== undefined) {
+        candidates.push(text.slice(s, i + 1));
+      }
+    }
+  }
+
+  if (candidates.length === 0) return null;
+
+  // Keep only objects that look like questions (have a prompt/question field),
+  // which filters out the outer wrapper object.
+  const parsed: unknown[] = [];
+  for (const raw of candidates) {
+    let value: unknown;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      try {
+        value = JSON.parse(repairLlmJson(raw));
+      } catch {
+        continue;
+      }
+    }
+    if (value && typeof value === 'object') {
+      const obj = value as Record<string, unknown>;
+      if (typeof obj.prompt === 'string' || typeof obj.question === 'string') {
+        parsed.push(value);
+      }
+    }
+  }
+  return parsed.length > 0 ? parsed : null;
+}
+
 function normalizeOptions(rawOptions: unknown): QuestionOption[] {
   const letters = ['A', 'B', 'C', 'D', 'E', 'F'];
   if (!rawOptions) return [];
@@ -500,9 +566,21 @@ export function parseAIQuestionsResponse(
       const repaired = repairLlmJson(extracted);
       parsed = JSON.parse(repaired);
       warnings.push('Auto-repaired minor JSON formatting / LaTeX escape characters.');
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Invalid JSON';
-      throw new Error(`Could not parse JSON from AI response: ${message}`);
+    } catch {
+      // Last resort: the response was likely truncated (reasoning model hit a
+      // token cap). Salvage any complete question objects.
+      const salvaged = salvageQuestionsFromTruncated(extracted);
+      if (salvaged && salvaged.length > 0) {
+        parsed = { questions: salvaged };
+        warnings.push(
+          'AI response was truncated; recovered ' +
+            salvaged.length +
+            ' complete question(s).',
+        );
+      } else {
+        const message = 'Invalid or truncated JSON response';
+        throw new Error(`Could not parse JSON from AI response: ${message}`);
+      }
     }
   }
 

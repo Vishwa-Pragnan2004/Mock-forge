@@ -333,6 +333,12 @@ async function callUpstreamAI(config, prompt, expectJson) {
         if (expectJson && (config.provider === 'groq' || config.provider === 'ollama')) {
           body.response_format = { type: 'json_object' };
         }
+        // Bound output so responses finish cleanly instead of being truncated
+        // mid-JSON. Reasoning models (OpenRouter nemotron) need extra headroom.
+        if (expectJson) {
+          body.max_tokens =
+            config.provider === 'openrouter' ? 8000 : 4000;
+        }
 
         const res = await fetch(url, {
           method: 'POST',
