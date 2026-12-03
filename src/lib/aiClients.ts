@@ -510,7 +510,8 @@ async function generateSectionWithSplit(
     ),
   );
 
-  // Pool -> dedup by stem -> shuffle -> slice to exact target.
+  // Pool -> dedup by stem. Keep the full overage; the caller marks the exact
+  // target subset via testQuestionIds and the Question Browser shows all.
   const seen = new Set<string>();
   const pooled: TestQuestion[] = [];
   for (const list of perProviderResults) {
@@ -522,7 +523,7 @@ async function generateSectionWithSplit(
     }
   }
 
-  return shuffle(pooled).slice(0, totalCount);
+  return shuffle(pooled);
 }
 
 /**
@@ -1232,12 +1233,21 @@ export async function generateTestWithAI(
       );
     }
 
+    // Keep ALL generated questions (target + overage) for the Question Browser,
+    // but mark a random subset of the exact target size as the actual test.
+    const testQuestions =
+      collected.length > totalCount
+        ? shuffle(collected).slice(0, totalCount)
+        : collected;
+    const testQuestionIds = testQuestions.map((q) => q.id);
+
     sections.push({
       id: targetSectionId,
       blueprintSectionId: bpSection.id,
       name: bpSection.name,
       timeLimitMinutes: bpSection.timeLimitMinutes,
       questions: collected,
+      testQuestionIds,
     });
     options?.onPartialSection?.(sections);
 

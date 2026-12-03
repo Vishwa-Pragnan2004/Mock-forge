@@ -94,7 +94,13 @@ export interface TestSectionData {
   blueprintSectionId: string;
   name: string;
   timeLimitMinutes: number;
+  /** All generated questions (target + overage). The Question Browser shows these. */
   questions: TestQuestion[];
+  /**
+   * IDs of the questions that form the actual test (exact target count).
+   * The TestRunner only uses these. When omitted, all `questions` are used.
+   */
+  testQuestionIds?: string[];
 }
 
 export interface GeneratedTest {

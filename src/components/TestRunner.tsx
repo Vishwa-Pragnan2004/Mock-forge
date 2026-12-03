@@ -82,12 +82,35 @@ function commitCurrentResponseStatus(
 }
 
 export function TestRunner({
-  test,
+  test: rawTest,
   initialAttempt,
   onSaveAttempt,
   onCompleteAttempt,
   onExit,
 }: TestRunnerProps) {
+  // The actual test uses only the questions marked in testQuestionIds (the
+  // exact target count). The full pool (with overage) is shown in the
+  // Question Browser on the home screen.
+  const test = useMemo<GeneratedTest>(() => {
+    const hasSubset = rawTest.sections.some(
+      (s) => Array.isArray(s.testQuestionIds) && s.testQuestionIds.length > 0,
+    );
+    if (!hasSubset) return rawTest;
+    return {
+      ...rawTest,
+      sections: rawTest.sections.map((s) => {
+        if (!Array.isArray(s.testQuestionIds) || s.testQuestionIds.length === 0) {
+          return s;
+        }
+        const ids = new Set(s.testQuestionIds);
+        return {
+          ...s,
+          questions: s.questions.filter((q) => ids.has(q.id)),
+        };
+      }),
+    };
+  }, [rawTest]);
+
   const [attempt, setAttempt] = useState<TestAttempt>(initialAttempt);
   const [paused, setPaused] = useState(false);
   const [showCalculator, setShowCalculator] = useState(false);
