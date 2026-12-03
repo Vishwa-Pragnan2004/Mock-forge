@@ -1,0 +1,380 @@
+import type { GeneratedTest } from '../types/exam';
+
+export const DEMO_TESTS: GeneratedTest[] = [
+  {
+    id: 'demo-jee-sprint',
+    blueprintId: 'preset-jee-main',
+    title: 'JEE Main PCM Mini-Mock (Demo)',
+    timingMode: 'overall',
+    totalTimeMinutes: 20,
+    enableCalculator: false,
+    hideTopicTagsDuringTest: true,
+    strictMode: false,
+    source: 'demo',
+    modelUsed: 'Built-in Sample',
+    createdAt: '2026-01-15T09:00:00.000Z',
+    sections: [
+      {
+        id: 'demo-jee-phy',
+        blueprintSectionId: 'jee-phy',
+        name: 'Physics',
+        timeLimitMinutes: 7,
+        questions: [
+          {
+            id: 'q-jee-p1',
+            sectionId: 'demo-jee-phy',
+            type: 'single_mcq',
+            topic: 'Kinematics',
+            difficulty: 'easy',
+            positiveMarks: 4,
+            negativeMarks: 1,
+            prompt:
+              'A particle starts from rest with uniform acceleration $a$. If its displacement in the last $2\\text{ s}$ of a $10\\text{ s}$ journey is $72\\text{ m}$, find the value of $a$.',
+            options: [
+              { id: 'A', text: '$2\\text{ m/s}^2$' },
+              { id: 'B', text: '$4\\text{ m/s}^2$' },
+              { id: 'C', text: '$6\\text{ m/s}^2$' },
+              { id: 'D', text: '$8\\text{ m/s}^2$' },
+            ],
+            correctOptions: ['B'],
+            explanation:
+              'Displacement in $10\\text{ s}$ is $s_{10} = \\frac{1}{2}a(10)^2 = 50a$. Displacement in $8\\text{ s}$ is $s_8 = \\frac{1}{2}a(8)^2 = 32a$. Thus $s_{10} - s_8 = 18a = 72 \\implies a = 4\\text{ m/s}^2$.',
+          },
+          {
+            id: 'q-jee-p2',
+            sectionId: 'demo-jee-phy',
+            type: 'single_mcq',
+            topic: 'Current Electricity',
+            difficulty: 'medium',
+            positiveMarks: 4,
+            negativeMarks: 1,
+            prompt:
+              'A uniform wire of resistance $R = 36\\,\\Omega$ is bent into a circle. What is the effective resistance between two points on the circle separated by an arc subtending an angle of $60^\\circ$ at the center?',
+            options: [
+              { id: 'A', text: '$5\\,\\Omega$' },
+              { id: 'B', text: '$6\\,\\Omega$' },
+              { id: 'C', text: '$10\\,\\Omega$' },
+              { id: 'D', text: '$12\\,\\Omega$' },
+            ],
+            correctOptions: ['A'],
+            explanation:
+              'The $60^\\circ$ arc has resistance $R_1 = \\frac{60}{360}\\times 36 = 6\\,\\Omega$. The remaining $300^\\circ$ arc has $R_2 = 30\\,\\Omega$. Since they are in parallel: $R_{\\text{eq}} = \\frac{6 \\times 30}{6 + 30} = \\frac{180}{36} = 5\\,\\Omega$.',
+          },
+          {
+            id: 'q-jee-p3',
+            sectionId: 'demo-jee-phy',
+            type: 'numerical',
+            topic: 'Electrostatics',
+            difficulty: 'medium',
+            positiveMarks: 4,
+            negativeMarks: 1,
+            prompt:
+              'Two identical point charges of $+2\\,\\mu\\text{C}$ are placed at $x = -3\\text{ m}$ and $x = +3\\text{ m}$. A third charge $q = -1\\,\\mu\\text{C}$ is placed at $y = 4\\text{ m}$ on the $y$-axis. If the magnitude of net electrostatic force on $q$ is $k\\,\\mu\\text{N}$ (take $\\frac{1}{4\\pi\\varepsilon_0} = 9\\times 10^9\\text{ N}\\cdot\\text{m}^2/\\text{C}^2$), find the integer value of $k$.',
+            options: [],
+            correctOptions: [],
+            numericalAnswer: 1152,
+            numericalTolerance: 1,
+            explanation:
+              'Distance from each $+2\\,\\mu\\text{C}$ charge to $(0, 4)$ is $r = \\sqrt{3^2 + 4^2} = 5\\text{ m}$. Force magnitude from one charge: $F_1 = \\frac{9\\times 10^9 \\times 2\\times 10^{-6} \\times 1\\times 10^{-6}}{25} = 0.72\\times 10^{-3}\\text{ N}$. Horizontal components cancel; vertical components add with $\\cos\\theta = \\frac{4}{5}$: $F_{\\text{net}} = 2 F_1 \\cos\\theta = 2(0.72\\times 10^{-3})(0.8) = 1.152\\times 10^{-3}\\text{ N} = 1152\\,\\mu\\text{N}$, so $k = 1152$.',
+          },
+        ],
+      },
+      {
+        id: 'demo-jee-chem',
+        blueprintSectionId: 'jee-chem',
+        name: 'Chemistry',
+        timeLimitMinutes: 6,
+        questions: [
+          {
+            id: 'q-jee-c1',
+            sectionId: 'demo-jee-chem',
+            type: 'single_mcq',
+            topic: 'Chemical Equilibrium',
+            difficulty: 'easy',
+            positiveMarks: 4,
+            negativeMarks: 1,
+            prompt:
+              'For the reversible reaction $\\text{N}_2(g) + 3\\text{H}_2(g) \\rightleftharpoons 2\\text{NH}_3(g)$ ($\\Delta H = -92.4\\text{ kJ/mol}$), which condition favors maximum equilibrium yield of $\\text{NH}_3$?',
+            options: [
+              { id: 'A', text: 'High temperature and low pressure' },
+              { id: 'B', text: 'Low temperature and high pressure' },
+              { id: 'C', text: 'High temperature and high pressure' },
+              { id: 'D', text: 'Addition of an inert gas at constant volume' },
+            ],
+            correctOptions: ['B'],
+            explanation:
+              'Since $\\Delta H < 0$ (exothermic), low temperature shifts equilibrium forward. Since $\\Delta n_g = 2 - 4 = -2 < 0$, high pressure shifts equilibrium toward fewer gaseous moles ($\\text{NH}_3$).',
+          },
+          {
+            id: 'q-jee-c2',
+            sectionId: 'demo-jee-chem',
+            type: 'single_mcq',
+            topic: 'General Organic Chemistry',
+            difficulty: 'medium',
+            positiveMarks: 4,
+            negativeMarks: 1,
+            prompt:
+              'Which of the following carbocations is the **most stable** in aqueous medium?',
+            options: [
+              { id: 'A', text: '$\\text{CH}_3\\text{CH}_2^+$' },
+              { id: 'B', text: '$(\\text{CH}_3)_2\\text{CH}^+$' },
+              { id: 'C', text: '$\\text{C}_6\\text{H}_5\\text{CH}_2^+$' },
+              { id: 'D', text: 'Tropylium cation ($\\text{C}_7\\text{H}_7^+$)' },
+            ],
+            correctOptions: ['D'],
+            explanation:
+              'The tropylium cation ($\\text{C}_7\\text{H}_7^+$) is cyclic, planar, fully conjugated, and has $6\\pi$ electrons, making it **aromatic** by Hückel’s rule and exceptionally stable.',
+          },
+          {
+            id: 'q-jee-c3',
+            sectionId: 'demo-jee-chem',
+            type: 'numerical',
+            topic: 'Chemical Kinetics',
+            difficulty: 'medium',
+            positiveMarks: 4,
+            negativeMarks: 1,
+            prompt:
+              'A first-order reaction is $75\\%$ complete in $40\\text{ minutes}$. How many minutes does it take for the reaction to be $87.5\\%$ complete?',
+            options: [],
+            correctOptions: [],
+            numericalAnswer: 60,
+            numericalTolerance: 0.1,
+            explanation:
+              '$75\\%$ completion corresponds to $2$ half-lives ($100\\% \\to 50\\% \\to 25\\%$), so $2t_{1/2} = 40 \\implies t_{1/2} = 20\\text{ min}$. $87.5\\%$ completion leaves $12.5\\%$, which is $3$ half-lives: $3 \\times 20 = 60\\text{ minutes}$.',
+          },
+        ],
+      },
+      {
+        id: 'demo-jee-math',
+        blueprintSectionId: 'jee-math',
+        name: 'Mathematics',
+        timeLimitMinutes: 7,
+        questions: [
+          {
+            id: 'q-jee-m1',
+            sectionId: 'demo-jee-math',
+            type: 'single_mcq',
+            topic: 'Definite Integration',
+            difficulty: 'medium',
+            positiveMarks: 4,
+            negativeMarks: 1,
+            prompt:
+              'Evaluate the definite integral: $$I = \\int_0^{\\pi/2} \\frac{\\sqrt{\\sin x}}{\\sqrt{\\sin x} + \\sqrt{\\cos x}}\\,dx$$',
+            options: [
+              { id: 'A', text: '$\\frac{\\pi}{2}$' },
+              { id: 'B', text: '$\\frac{\\pi}{4}$' },
+              { id: 'C', text: '$\\frac{\\pi}{8}$' },
+              { id: 'D', text: '$1$' },
+            ],
+            correctOptions: ['B'],
+            explanation:
+              'Applying King’s property $\\int_0^a f(x)\\,dx = \\int_0^a f(a-x)\\,dx$: replacing $x$ with $\\frac{\\pi}{2} - x$ swaps $\\sin x$ and $\\cos x$. Adding the two equations gives $2I = \\int_0^{\\pi/2} 1\\,dx = \\frac{\\pi}{2} \\implies I = \\frac{\\pi}{4}$.',
+          },
+          {
+            id: 'q-jee-m2',
+            sectionId: 'demo-jee-math',
+            type: 'multi_mcq',
+            topic: 'Matrices & Determinants',
+            difficulty: 'hard',
+            positiveMarks: 4,
+            negativeMarks: 0,
+            partialMarking: true,
+            prompt:
+              'Let $A$ be a $3\\times 3$ invertible real matrix such that $A^2 - 5A + 6I = 0$. Which of the following statements are necessarily **true**?',
+            options: [
+              { id: 'A', text: 'Every eigenvalue of $A$ is either $2$ or $3$.' },
+              { id: 'B', text: '$A^{-1} = \\frac{1}{6}(5I - A)$' },
+              { id: 'C', text: '$\\det(A)$ can equal $10$.' },
+              { id: 'D', text: '$\\text{tr}(A)$ must be an integer between $6$ and $9$ inclusive.' },
+            ],
+            correctOptions: ['A', 'B', 'D'],
+            explanation:
+              'Since $(\\lambda - 2)(\\lambda - 3) = 0$ annihilates $A$, eigenvalues can only be $2$ or $3$ (A is true). Thus $\\det(A) \\in \\{8, 12, 18, 27\\}$ so $10$ is impossible (C is false), and $\\text{tr}(A) \\in \\{6, 7, 8, 9\\}$ (D is true). Multiplying $A^2 - 5A + 6I = 0$ by $A^{-1}$ gives $A - 5I + 6A^{-1} = 0 \\implies A^{-1} = \\frac{1}{6}(5I - A)$ (B is true).',
+          },
+          {
+            id: 'q-jee-m3',
+            sectionId: 'demo-jee-math',
+            type: 'numerical',
+            topic: 'Probability',
+            difficulty: 'easy',
+            positiveMarks: 4,
+            negativeMarks: 1,
+            prompt:
+              'Two fair six-sided dice are rolled simultaneously. Let the probability that the sum of the two numbers is a prime number be $\\frac{p}{q}$ in simplest form. Find $p + q$.',
+            options: [],
+            correctOptions: [],
+            numericalAnswer: 17,
+            numericalTolerance: 0,
+            explanation:
+              'Prime sums possible are $2, 3, 5, 7, 11$ with counts $1 + 2 + 4 + 6 + 2 = 15$ out of $36$ outcomes. Thus $P = \\frac{15}{36} = \\frac{5}{12}$, giving $p + q = 5 + 12 = 17$.',
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'demo-cat-mini',
+    blueprintId: 'preset-cat',
+    title: 'CAT Sectional Mock (Demo — RC + DILR + QA)',
+    timingMode: 'sectional',
+    totalTimeMinutes: 15,
+    enableCalculator: true,
+    hideTopicTagsDuringTest: true,
+    strictMode: false,
+    source: 'demo',
+    modelUsed: 'Built-in Sample',
+    createdAt: '2026-01-16T09:00:00.000Z',
+    sections: [
+      {
+        id: 'demo-cat-varc',
+        blueprintSectionId: 'cat-varc',
+        name: 'VARC',
+        timeLimitMinutes: 5,
+        questions: [
+          {
+            id: 'q-cat-v1',
+            sectionId: 'demo-cat-varc',
+            type: 'single_mcq',
+            topic: 'Reading Comprehension',
+            difficulty: 'medium',
+            positiveMarks: 3,
+            negativeMarks: 1,
+            passageId: 'cat-rc-1',
+            passageTitle: 'Passage 1: Algorithms and Urban Transit',
+            passageText:
+              'Cities have increasingly turned to predictive routing algorithms to ease rush-hour congestion. In theory, nudging commuters onto underused arterial roads smooths demand across the network. Yet empirical traffic audits reveal a subtle paradox: when routing apps direct drivers onto quiet residential streets to shave ninety seconds off a trip, those streets quickly saturate, creating bottlenecks where none existed before.\n\nPlanners argue that the flaw lies not in prediction itself, but in optimizing for the individual driver rather than system-wide equilibrium. Until navigation incentives align personal travel time with collective throughput, software will remain a polite redistributor of gridlock rather than its cure.',
+            prompt: 'Which of the following best captures the central paradox described in the passage?',
+            options: [
+              { id: 'A', text: 'Predictive routing increases public transit ridership at the expense of cars.' },
+              { id: 'B', text: 'Individual route optimization generates new congestion by overloading secondary streets.' },
+              { id: 'C', text: 'Traffic planners lack accurate real-time data from residential neighborhoods.' },
+              { id: 'D', text: 'Drivers ignore routing recommendations during peak rush hours.' },
+            ],
+            correctOptions: ['B'],
+            explanation:
+              'The first paragraph explicitly contrasts the theoretical smoothing of traffic with the paradox that routing individuals onto quiet streets creates new bottlenecks there.',
+          },
+          {
+            id: 'q-cat-v2',
+            sectionId: 'demo-cat-varc',
+            type: 'single_mcq',
+            topic: 'Reading Comprehension',
+            difficulty: 'medium',
+            positiveMarks: 3,
+            negativeMarks: 1,
+            passageId: 'cat-rc-1',
+            passageTitle: 'Passage 1: Algorithms and Urban Transit',
+            passageText:
+              'Cities have increasingly turned to predictive routing algorithms to ease rush-hour congestion. In theory, nudging commuters onto underused arterial roads smooths demand across the network. Yet empirical traffic audits reveal a subtle paradox: when routing apps direct drivers onto quiet residential streets to shave ninety seconds off a trip, those streets quickly saturate, creating bottlenecks where none existed before.\n\nPlanners argue that the flaw lies not in prediction itself, but in optimizing for the individual driver rather than system-wide equilibrium. Until navigation incentives align personal travel time with collective throughput, software will remain a polite redistributor of gridlock rather than its cure.',
+            prompt: 'Why does the author refer to routing software as a "polite redistributor of gridlock"?',
+            options: [
+              { id: 'A', text: 'It moves delays across streets without lowering total network congestion.' },
+              { id: 'B', text: 'It charges surge fees to drivers entering downtown districts.' },
+              { id: 'C', text: 'It fails to predict weather-related traffic delays.' },
+              { id: 'D', text: 'It encourages courteous driving behavior among commuters.' },
+            ],
+            correctOptions: ['A'],
+            explanation:
+              'In the concluding sentence, the phrase underscores that shifting cars onto alternate streets merely relocates congestion rather than eliminating it.',
+          },
+        ],
+      },
+      {
+        id: 'demo-cat-dilr',
+        blueprintSectionId: 'cat-dilr',
+        name: 'DILR',
+        timeLimitMinutes: 5,
+        questions: [
+          {
+            id: 'q-cat-d1',
+            sectionId: 'demo-cat-dilr',
+            type: 'single_mcq',
+            topic: 'Data Interpretation',
+            difficulty: 'medium',
+            positiveMarks: 3,
+            negativeMarks: 1,
+            passageId: 'cat-di-1',
+            passageTitle: 'Caselet: Regional Warehouses Q1–Q3',
+            passageText:
+              'A logistics company operates four regional warehouses (**North, South, East, West**). Quarterly dispatch volumes (in thousand units) are listed below:\n\n| Warehouse | Q1 | Q2 | Q3 |\n|---|---:|---:|---:|\n| North | 120 | 150 | 180 |\n| South | 200 | 180 | 220 |\n| East | 90 | 135 | 120 |\n| West | 150 | 165 | 195 |\n\nEach unit dispatched in Q1, Q2, and Q3 generated revenue of ₹40, ₹45, and ₹50 respectively.',
+            prompt: 'Which warehouse recorded the highest percentage growth in dispatch volume from Q1 to Q3?',
+            options: [
+              { id: 'A', text: 'North' },
+              { id: 'B', text: 'South' },
+              { id: 'C', text: 'East' },
+              { id: 'D', text: 'West' },
+            ],
+            correctOptions: ['A'],
+            explanation:
+              'Growth Q1 → Q3: North = $(180-120)/120 = 50\\%$, South = $(220-200)/200 = 10\\%$, East = $(120-90)/90 = 33.3\\%$, West = $(195-150)/150 = 30\\%$. Therefore, **North** recorded the highest percentage growth ($50\\%$).',
+          },
+          {
+            id: 'q-cat-d2',
+            sectionId: 'demo-cat-dilr',
+            type: 'numerical',
+            topic: 'Data Interpretation',
+            difficulty: 'easy',
+            positiveMarks: 3,
+            negativeMarks: 0,
+            passageId: 'cat-di-1',
+            passageTitle: 'Caselet: Regional Warehouses Q1–Q3',
+            passageText:
+              'A logistics company operates four regional warehouses (**North, South, East, West**). Quarterly dispatch volumes (in thousand units) are listed below:\n\n| Warehouse | Q1 | Q2 | Q3 |\n|---|---:|---:|---:|\n| North | 120 | 150 | 180 |\n| South | 200 | 180 | 220 |\n| East | 90 | 135 | 120 |\n| West | 150 | 165 | 195 |\n\nEach unit dispatched in Q1, Q2, and Q3 generated revenue of ₹40, ₹45, and ₹50 respectively.',
+            prompt:
+              'What was the total dispatch volume (in thousand units) across all four warehouses combined in Q2?',
+            options: [],
+            correctOptions: [],
+            numericalAnswer: 630,
+            numericalTolerance: 0,
+            explanation: 'Sum of Q2 column: $150 + 180 + 135 + 165 = 630$ thousand units.',
+          },
+        ],
+      },
+      {
+        id: 'demo-cat-qa',
+        blueprintSectionId: 'cat-qa',
+        name: 'QA',
+        timeLimitMinutes: 5,
+        questions: [
+          {
+            id: 'q-cat-q1',
+            sectionId: 'demo-cat-qa',
+            type: 'numerical',
+            topic: 'Arithmetic',
+            difficulty: 'medium',
+            positiveMarks: 3,
+            negativeMarks: 0,
+            prompt:
+              'A train travels from City A to City B at $60\\text{ km/h}$ and returns along the same route at $90\\text{ km/h}$. What is its average speed (in $\\text{km/h}$) for the entire round trip?',
+            options: [],
+            correctOptions: [],
+            numericalAnswer: 72,
+            numericalTolerance: 0,
+            explanation:
+              'For equal distances, average speed $= \\frac{2v_1 v_2}{v_1 + v_2} = \\frac{2 \\times 60 \\times 90}{60 + 90} = \\frac{10800}{150} = 72\\text{ km/h}$.',
+          },
+          {
+            id: 'q-cat-q2',
+            sectionId: 'demo-cat-qa',
+            type: 'single_mcq',
+            topic: 'Algebra',
+            difficulty: 'medium',
+            positiveMarks: 3,
+            negativeMarks: 1,
+            prompt:
+              'If $x + \\frac{1}{x} = 5$, what is the value of $x^3 + \\frac{1}{x^3}$?',
+            options: [
+              { id: 'A', text: '$110$' },
+              { id: 'B', text: '$115$' },
+              { id: 'C', text: '$125$' },
+              { id: 'D', text: '$140$' },
+            ],
+            correctOptions: ['A'],
+            explanation:
+              'Using $x^3 + \\frac{1}{x^3} = (x + \\frac{1}{x})^3 - 3(x + \\frac{1}{x}) = 5^3 - 3(5) = 125 - 15 = 110$.',
+          },
+        ],
+      },
+    ],
+  },
+];

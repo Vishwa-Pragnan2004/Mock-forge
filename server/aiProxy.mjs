@@ -1,0 +1,520 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+const PROVIDER_LABELS = {
+  gemini: 'Google Gemini',
+  groq: 'Groq Cloud',
+  openrouter: 'OpenRouter (:free)',
+  nvidia: 'NVIDIA NIM',
+  ollama: 'Ollama (Local AI)',
+  custom: 'Custom AI',
+};
+
+const DEFAULT_MODELS = {
+  gemini: 'gemini-3.5-flash',
+  groq: 'openai/gpt-oss-120b',
+  openrouter: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+  nvidia: 'minimaxai/minimax-m3.1-flash',
+  ollama: 'qwen2.5:7b',
+  custom: '',
+};
+
+const DEFAULT_URLS = {
+  gemini: 'https://generativelanguage.googleapis.com/v1beta',
+  groq: 'https://api.groq.com/openai/v1',
+  openrouter: 'https://openrouter.ai/api/v1',
+  nvidia: 'https://integrate.api.nvidia.com/v1',
+  ollama: 'http://localhost:11434/v1',
+  custom: '',
+};
+
+// Free OpenRouter models tried in order when the primary model is empty or
+// rate-limited. Same API key / shared free pool, but a different model pool.
+// Ordered light/fast & reliable first; the heavy 550B is a last resort.
+const OPENROUTER_MODEL_FALLBACKS = [
+  'nvidia/nemotron-3.5-lightning:free',
+  'baidu/ernie-5.5-flash-preview:free',
+  'nvidia/nemotron-3-ultra-550b-a55b:free',
+];
+
+// Gemini models tried in order when the primary model is empty or rate-limited
+// (e.g. 429 / 503). Same API key; a different model often has its own quota.
+// NOTE: only currently-served models — older 1.5/2.0/2.5 IDs are retired (404).
+const GEMINI_MODEL_FALLBACKS = [
+  'gemini-flash-lite-latest',
+  'gemini-3.5-flash-lite',
+  'gemini-flash-latest',
+];
+
+// NVIDIA NIM models tried in order when the primary model is empty, retired
+// (410) or rate-limited. Same API key; NVIDIA retires model IDs frequently.
+// Ordered light/fast first, then the heavier 550B as a last resort.
+const NVIDIA_MODEL_FALLBACKS = [
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+];
+
+/**
+ * Parse .env / .env.local files cleanly without external dependencies.
+ * Re-reads on demand so adding a key to .env works immediately without restart.
+ */
+export function loadEnvConfig(rootDir = process.cwd()) {
+  const merged = {};
+
+  for (const filename of ['.env', '.env.local']) {
+    const filePath = path.join(rootDir, filename);
+    if (!fs.existsSync(filePath)) continue;
+    try {
+      const content = fs.readFileSync(filePath, 'utf8');
+      for (const rawLine of content.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const eqIdx = line.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const key = line.slice(0, eqIdx).trim();
+        let val = line.slice(eqIdx + 1).trim();
+        if (
+          (val.startsWith('"') && val.endsWith('"')) ||
+          (val.startsWith("'") && val.endsWith("'"))
+        ) {
+          val = val.slice(1, -1);
+        }
+        merged[key] = val;
+      }
+    } catch {
+      // Ignore unreadable env file
+    }
+  }
+
+  // Real process.env takes precedence over .env files
+  return { ...merged, ...process.env };
+}
+
+function detectConfiguredProviders(env) {
+  const configured = [];
+  if (env.GEMINI_API_KEY?.trim()) configured.push('gemini');
+  if (env.GROQ_API_KEY?.trim()) configured.push('groq');
+  if (env.OPENROUTER_API_KEY?.trim()) configured.push('openrouter');
+  if (env.NVIDIA_API_KEY?.trim()) configured.push('nvidia');
+  if (env.OLLAMA_ENABLED === 'true') configured.push('ollama');
+  if (env.CUSTOM_AI_BASE_URL?.trim() && env.CUSTOM_AI_MODEL?.trim()) {
+    configured.push('custom');
+  }
+  return configured;
+}
+
+export function resolveServerProvider(env, override) {
+  if (override && override.provider && override.model) {
+    const p = override.provider;
+    const needsKey = p !== 'ollama' && p !== 'custom';
+    // Explicit request to use the server-side .env key for a specific provider
+    // (used by client-side failover when the browser has no key of its own).
+    if (override.useEnvKey) {
+      const configured = detectConfiguredProviders(env);
+      if (configured.includes(p)) {
+        return buildEnvProviderConfig(env, p, configured);
+      }
+    }
+    if (!needsKey || (override.apiKey && override.apiKey.trim())) {
+      return {
+        ready: true,
+        source: 'client',
+        provider: p,
+        providerLabel: PROVIDER_LABELS[p] || 'AI Provider',
+        apiKey: (override.apiKey || '').trim(),
+        model: override.model.trim(),
+        baseUrl: (override.baseUrl || DEFAULT_URLS[p] || '').trim(),
+      };
+    }
+  }
+
+  const configured = detectConfiguredProviders(env);
+
+  const requested = (env.AI_PROVIDER || 'auto').toLowerCase().trim();
+  let chosen = null;
+  if (requested !== 'auto' && configured.includes(requested)) {
+    chosen = requested;
+  } else if (configured.length > 0) {
+    chosen = configured[0];
+  }
+
+  if (!chosen) {
+    return {
+      ready: false,
+      source: 'none',
+      provider: 'gemini',
+      providerLabel: PROVIDER_LABELS.gemini,
+      apiKey: '',
+      model: env.GEMINI_MODEL || DEFAULT_MODELS.gemini,
+      baseUrl: DEFAULT_URLS.gemini,
+      configuredProviders: [],
+    };
+  }
+
+  return buildEnvProviderConfig(env, chosen, configured);
+}
+
+function buildEnvProviderConfig(env, provider, configured) {
+  const keyMap = {
+    gemini: env.GEMINI_API_KEY || '',
+    groq: env.GROQ_API_KEY || '',
+    openrouter: env.OPENROUTER_API_KEY || '',
+    nvidia: env.NVIDIA_API_KEY || '',
+    ollama: 'ollama',
+    custom: env.CUSTOM_AI_API_KEY || '',
+  };
+  const modelMap = {
+    gemini: env.GEMINI_MODEL || DEFAULT_MODELS.gemini,
+    groq: env.GROQ_MODEL || DEFAULT_MODELS.groq,
+    openrouter: env.OPENROUTER_MODEL || DEFAULT_MODELS.openrouter,
+    nvidia: env.NVIDIA_MODEL || DEFAULT_MODELS.nvidia,
+    ollama: env.OLLAMA_MODEL || DEFAULT_MODELS.ollama,
+    custom: env.CUSTOM_AI_MODEL || '',
+  };
+  const urlMap = {
+    gemini: env.GEMINI_BASE_URL || DEFAULT_URLS.gemini,
+    groq: env.GROQ_BASE_URL || DEFAULT_URLS.groq,
+    openrouter: env.OPENROUTER_BASE_URL || DEFAULT_URLS.openrouter,
+    nvidia: env.NVIDIA_BASE_URL || DEFAULT_URLS.nvidia,
+    ollama: env.OLLAMA_BASE_URL || DEFAULT_URLS.ollama,
+    custom: env.CUSTOM_AI_BASE_URL || '',
+  };
+
+  return {
+    ready: true,
+    source: 'env',
+    provider,
+    providerLabel: PROVIDER_LABELS[provider] || provider,
+    apiKey: keyMap[provider].trim(),
+    model: modelMap[provider].trim(),
+    baseUrl: urlMap[provider].trim(),
+    configuredProviders: configured,
+  };
+}
+
+function validateProviderKeyMismatch(provider, apiKey) {
+  const key = (apiKey || '').trim();
+  if (!key) return;
+  if (key.startsWith('gsk_') && provider !== 'groq') {
+    throw new Error(
+      "This API key starts with 'gsk_', which is a Groq Cloud key — not a " +
+        `${PROVIDER_LABELS[provider] || provider} key. Switch provider to Groq Cloud (or set GROQ_API_KEY in .env).`,
+    );
+  }
+  if (key.startsWith('sk-or-') && provider !== 'openrouter') {
+    throw new Error(
+      "This API key starts with 'sk-or-', which is an OpenRouter key — not a " +
+        `${PROVIDER_LABELS[provider] || provider} key. Switch provider to OpenRouter (:free).`,
+    );
+  }
+  if (key.startsWith('nvapi-') && provider !== 'nvidia') {
+    throw new Error(
+      "This API key starts with 'nvapi-', which is an NVIDIA NIM key — not a " +
+        `${PROVIDER_LABELS[provider] || provider} key. Switch provider to NVIDIA NIM.`,
+    );
+  }
+  if ((key.startsWith('AIza') || key.startsWith('AQ.')) && provider !== 'gemini') {
+    throw new Error(
+      `This looks like a Google Gemini key — not a ${PROVIDER_LABELS[provider] || provider} key. Switch provider to Google Gemini.`,
+    );
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function callUpstreamAI(config, prompt, expectJson) {
+  if (!config.ready) {
+    throw new Error(
+      'AI engine is not configured yet. Add GEMINI_API_KEY or GROQ_API_KEY in .env (or configure a key in AI Settings).',
+    );
+  }
+  validateProviderKeyMismatch(config.provider, config.apiKey);
+
+  const maxAttempts = 3;
+  let lastErr = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      if (config.provider === 'gemini') {
+        const base = config.baseUrl.replace(/\/+$/, '');
+        // Try the primary model, then fall back to other Gemini models on
+        // empty / rate-limited responses (same API key).
+        const geminiModels = Array.from(
+          new Set([config.model, ...GEMINI_MODEL_FALLBACKS].filter(Boolean)),
+        );
+        let lastModelErr = null;
+        for (const model of geminiModels) {
+          const url = `${base}/models/${encodeURIComponent(model)}:generateContent`;
+          const res = await fetch(url, {
+            method: 'POST',
+            signal: AbortSignal.timeout(45000),
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': config.apiKey,
+            },
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts: [{ text: prompt }] }],
+              generationConfig: {
+                temperature: 0.4,
+                ...(expectJson ? { responseMimeType: 'application/json' } : {}),
+              },
+            }),
+          });
+
+          const data = await res.json().catch(() => ({}));
+          if (res.status === 429 || res.status === 503) {
+            // Rate-limited / overloaded for THIS model — advance to the next
+            // fallback model (each model has its own quota) instead of
+            // retrying the same one. The outer loop adds backoff if all fail.
+            lastModelErr = new Error(
+              data?.error?.message || `Gemini API error (${res.status})`,
+            );
+            continue;
+          }
+          if (!res.ok) {
+            lastModelErr = new Error(
+              data?.error?.message || `Gemini API error (${res.status})`,
+            );
+            continue;
+          }
+          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (!text) {
+            lastModelErr = new Error('Gemini returned an empty response.');
+            continue;
+          }
+          return { text, model };
+        }
+        if (lastModelErr) throw lastModelErr;
+        throw new Error('Gemini returned no response.');
+      }
+
+      // OpenAI-compatible path (Groq, OpenRouter, Ollama, Custom)
+      const base = config.baseUrl.replace(/\/+$/, '');
+      const url = `${base}/chat/completions`;
+      const headers = { 'Content-Type': 'application/json' };
+      if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
+      if (config.provider === 'openrouter') {
+        headers['HTTP-Referer'] = 'http://localhost:5173';
+        headers['X-Title'] = 'MockForge Exam Studio';
+      }
+
+      // For OpenRouter / NVIDIA, if the primary model is empty, retired or
+      // rate-limited, try the other models (same key) before giving up.
+      const fallbackModels =
+        config.provider === 'openrouter'
+          ? OPENROUTER_MODEL_FALLBACKS
+          : config.provider === 'nvidia'
+            ? NVIDIA_MODEL_FALLBACKS
+            : [];
+      const modelList =
+        fallbackModels.length > 0
+          ? Array.from(
+              new Set([config.model, ...fallbackModels].filter(Boolean)),
+            )
+          : [config.model];
+
+      let lastModelErr = null;
+      for (const model of modelList) {
+        const body = {
+          model,
+          temperature: 0.4,
+          messages: [
+            {
+              role: 'system',
+              content: expectJson
+                ? 'You are an expert competitive exam paper setter. Return strictly valid JSON only.'
+                : 'You are a helpful academic verification assistant.',
+            },
+            { role: 'user', content: prompt },
+          ],
+        };
+        if (expectJson && (config.provider === 'groq' || config.provider === 'ollama')) {
+          body.response_format = { type: 'json_object' };
+        }
+
+        const res = await fetch(url, {
+          method: 'POST',
+          signal: AbortSignal.timeout(45000),
+          headers,
+          body: JSON.stringify(body),
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 429 || res.status === 503) {
+          // Advance to the next fallback model (own quota) rather than
+          // retrying the same one; outer loop handles backoff if all fail.
+          lastModelErr = new Error(
+            data?.error?.message || `${config.providerLabel} error (${res.status})`,
+          );
+          if (fallbackModels.length > 0) continue;
+          if (attempt < maxAttempts - 1) {
+            await sleep(1500 * (attempt + 1));
+            continue;
+          }
+          throw lastModelErr;
+        }
+        if (!res.ok) {
+          const msg = data?.error?.message || `${config.providerLabel} error (${res.status})`;
+          if (config.provider === 'openrouter' && res.status === 401) {
+            throw new Error(
+              `${msg}. Verify that you pasted a valid OpenRouter key (starts with sk-or-) and not a Groq/Gemini key.`,
+            );
+          }
+          lastModelErr = new Error(msg);
+          if (fallbackModels.length > 0) continue;
+          throw lastModelErr;
+        }
+        const text = data?.choices?.[0]?.message?.content;
+        if (!text) {
+          lastModelErr = new Error('AI provider returned an empty response.');
+          if (fallbackModels.length > 0) continue;
+          throw lastModelErr;
+        }
+        return { text, model };
+      }
+      if (lastModelErr) throw lastModelErr;
+      throw new Error('AI provider returned no response.');
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error('AI request failed');
+      if (attempt < maxAttempts - 1 && /429|503|high demand|rate|timeout|fetch/i.test(lastErr.message)) {
+        await sleep(1500 * (attempt + 1));
+        continue;
+      }
+      throw lastErr;
+    }
+  }
+
+  throw lastErr || new Error('AI request failed');
+}
+
+async function callWithEnvFallback(env, resolved, prompt, expectJson) {
+  try {
+    const { text, model } = await callUpstreamAI(resolved, prompt, expectJson);
+    return { text, resolved: { ...resolved, model } };
+  } catch (primaryErr) {
+    const isAutoEnv =
+      resolved.source === 'env' &&
+      (env.AI_PROVIDER || 'auto').toLowerCase().trim() === 'auto' &&
+      Array.isArray(resolved.configuredProviders) &&
+      resolved.configuredProviders.length > 1;
+
+    if (!isAutoEnv) throw primaryErr;
+
+    for (const alt of resolved.configuredProviders) {
+      if (alt === resolved.provider) continue;
+      const altConfig = buildEnvProviderConfig(env, alt, resolved.configuredProviders);
+      try {
+        const { text, model } = await callUpstreamAI(altConfig, prompt, expectJson);
+        return { text, resolved: { ...altConfig, model } };
+      } catch {
+        // Try next configured fallback provider
+      }
+    }
+    throw primaryErr;
+  }
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 2 * 1024 * 1024) {
+        reject(new Error('Request payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        reject(new Error('Invalid JSON request body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, payload) {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json');
+  res.end(JSON.stringify(payload));
+}
+
+export function createAIMiddleware(rootDir = process.cwd()) {
+  return async function aiMiddleware(req, res, next) {
+    const pathname = (req.url || '').split('?')[0];
+    if (!pathname.startsWith('/api/')) {
+      return next();
+    }
+
+    const env = loadEnvConfig(rootDir);
+
+    if (req.method === 'GET' && pathname === '/api/health') {
+      const resolved = resolveServerProvider(env, null);
+      return sendJson(res, 200, {
+        ready: resolved.ready,
+        source: resolved.source,
+        provider: resolved.provider,
+        providerLabel: resolved.providerLabel,
+        model: resolved.model,
+        configuredProviders: resolved.configuredProviders || [],
+      });
+    }
+
+    if (req.method === 'POST' && (pathname === '/api/ai-complete' || pathname === '/api/test-connection')) {
+      try {
+        const body = await readJsonBody(req);
+        const override = body.providerOverride || null;
+        // Prefer server .env when configured unless the user specifically passes an override
+        const serverResolved = resolveServerProvider(env, null);
+        const hasOverride =
+          override &&
+          (override.apiKey ||
+            override.useEnvKey ||
+            override.provider === 'ollama' ||
+            override.provider === 'custom');
+        const resolved = hasOverride
+          ? resolveServerProvider(env, override)
+          : serverResolved;
+
+        const prompt =
+          pathname === '/api/test-connection'
+            ? 'Reply with valid JSON: {"status":"ok","message":"Connected"}'
+            : String(body.prompt || '');
+
+        if (!prompt.trim()) {
+          return sendJson(res, 400, { ok: false, error: 'Prompt is required.' });
+        }
+
+        const { text, resolved: usedProvider } = await callWithEnvFallback(
+          env,
+          resolved,
+          prompt,
+          body.expectJson !== false,
+        );
+        return sendJson(res, 200, {
+          ok: true,
+          text,
+          provider: usedProvider.provider,
+          providerLabel: usedProvider.providerLabel,
+          model: usedProvider.model,
+          source: usedProvider.source,
+        });
+      } catch (err) {
+        return sendJson(res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Server AI call failed',
+        });
+      }
+    }
+
+    return sendJson(res, 404, { ok: false, error: 'API route not found' });
+  };
+}

@@ -1,0 +1,1292 @@
+import type {
+  AIProviderId,
+  AIProviderSettings,
+  BlueprintSection,
+  ExamBlueprint,
+  GeneratedTest,
+  TestQuestion,
+  TestSectionData,
+  TestSource,
+} from '../types/exam';
+import {
+  buildSectionPrompt,
+  buildSyllabusSplitPrompt,
+  getBlueprintTotalQuestions,
+  getSectionTotalQuestions,
+  parseAIQuestionsResponse,
+  parseSyllabusSplit,
+  planSectionBatches,
+  splitSyllabusFallback,
+} from './promptAndParser';
+
+export interface ProviderMetadata {
+  id: AIProviderId;
+  label: string;
+  badge: string;
+  freeNote: string;
+  needsKey: boolean;
+  keyUrl?: string;
+  suggestedModels: string[];
+}
+
+export const AI_PROVIDER_META: Record<AIProviderId, ProviderMetadata> = {
+  gemini: {
+    id: 'gemini',
+    label: 'Google Gemini',
+    badge: 'Free AI Studio Tier',
+    freeNote:
+      'Free API key from Google AI Studio (generous daily quota, native JSON mode).',
+    needsKey: true,
+    keyUrl: 'https://aistudio.google.com/apikey',
+    suggestedModels: [
+      'gemini-3.5-flash',
+      'gemini-3.8-flash',
+      'gemini-3.5-flash-lite',
+    ],
+  },
+  groq: {
+    id: 'groq',
+    label: 'Groq Cloud',
+    badge: 'Ultra-Fast Free Tier',
+    freeNote: 'Very fast free-tier inference for GPT-OSS & Qwen models.',
+    needsKey: true,
+    keyUrl: 'https://console.groq.com/keys',
+    suggestedModels: [
+      'openai/gpt-oss-120b',
+      'qwen/qwen3.8-27b',
+      'openai/gpt-oss-20b',
+    ],
+  },
+  openrouter: {
+    id: 'openrouter',
+    label: 'OpenRouter (:free)',
+    badge: 'Free Community Models',
+    freeNote:
+      'Use models suffixed with :free at zero cost with an OpenRouter key (sk-or-...).',
+    needsKey: true,
+    keyUrl: 'https://openrouter.ai/keys',
+    suggestedModels: [
+      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+      'nvidia/nemotron-3.5-lightning:free',
+      'baidu/ernie-5.5-flash-preview:free',
+    ],
+  },
+  nvidia: {
+    id: 'nvidia',
+    label: 'NVIDIA NIM',
+    badge: 'Free Dev Tier',
+    freeNote:
+      'OpenAI-compatible NVIDIA API (integrate.api.nvidia.com). Key starts with nvapi-.',
+    needsKey: true,
+    keyUrl: 'https://build.nvidia.com/',
+    suggestedModels: [
+      'minimaxai/minimax-m3.1-flash',
+      'nvidia/nemotron-3.5-lightning-30b-a3b',
+      'nvidia/nemotron-3-ultra-550b-a55b',
+    ],
+  },
+  ollama: {
+    id: 'ollama',
+    label: 'Ollama (Local AI)',
+    badge: '100% Free & Offline',
+    freeNote:
+      'Runs locally on your PC at http://localhost:11434 — zero internet or API key.',
+    needsKey: false,
+    suggestedModels: ['qwen2.5:7b', 'llama3.1:8b', 'gemma3:12b'],
+  },
+  custom: {
+    id: 'custom',
+    label: 'Custom OpenAI-Compatible',
+    badge: 'Any Endpoint',
+    freeNote:
+      'Connect LM Studio, Together, Mistral, or any OpenAI-compatible URL.',
+    needsKey: false,
+    suggestedModels: [],
+  },
+};
+
+export interface ServerAIHealth {
+  ready: boolean;
+  source: 'env' | 'none';
+  provider: AIProviderId;
+  providerLabel: string;
+  model: string;
+  configuredProviders: string[];
+}
+
+export async function fetchServerAIHealth(): Promise<ServerAIHealth> {
+  try {
+    const res = await fetch('/api/health');
+    if (!res.ok) throw new Error('Health check failed');
+    return (await res.json()) as ServerAIHealth;
+  } catch {
+    return {
+      ready: false,
+      source: 'none',
+      provider: 'gemini',
+      providerLabel: 'Google Gemini',
+      model: 'gemini-3.5-flash',
+      configuredProviders: [],
+    };
+  }
+}
+
+function buildClientOverride(
+  settings: AIProviderSettings,
+  serverHealth?: ServerAIHealth | null,
+) {
+  const activeCfg = settings.providers[settings.activeProvider];
+  const meta = AI_PROVIDER_META[settings.activeProvider];
+  const clientConfigured =
+    (!meta.needsKey && Boolean(activeCfg.baseUrl.trim()) && Boolean(activeCfg.model.trim())) ||
+    Boolean(activeCfg.apiKey.trim());
+
+  // When server .env is configured, prefer server .env unless the user specifically entered an API key in Settings
+  if (serverHealth?.ready && !activeCfg.apiKey.trim()) {
+    return null;
+  }
+  if (!clientConfigured) return null;
+
+  return {
+    provider: settings.activeProvider,
+    apiKey: activeCfg.apiKey.trim(),
+    model: activeCfg.model.trim(),
+    baseUrl: activeCfg.baseUrl.trim(),
+  };
+}
+
+/**
+ * Builds an ordered list of provider overrides to attempt, so generation can
+ * fail over to a working provider when the active one errors OR returns fewer
+ * questions than requested.
+ *
+ * Order:
+ *  1. The active provider (client key if present, else server .env default).
+ *  2. Every other server-.env-configured provider (via useEnvKey).
+ *  3. Any other client-configured provider in Settings.
+ */
+function buildProviderCandidates(
+  settings: AIProviderSettings,
+  serverHealth?: ServerAIHealth | null,
+): ProviderCandidate[] {
+  const candidates: ProviderCandidate[] = [];
+  const seen = new Set<string>();
+
+  const push = (c: ProviderOverride | null, id: AIProviderId, model: string) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    candidates.push({ id, override: c, model });
+  };
+
+  // 1. Active provider
+  const primary = buildClientOverride(settings, serverHealth);
+  const primaryId = primary?.provider ?? settings.activeProvider;
+  push(
+    primary,
+    primaryId,
+    primary?.model ?? settings.providers[primaryId]?.model ?? '',
+  );
+
+  // 2. Other env-configured providers on the server
+  const envProviders = serverHealth?.configuredProviders ?? [];
+  for (const pid of envProviders) {
+    if (seen.has(pid)) continue;
+    const id = pid as AIProviderId;
+    const meta = AI_PROVIDER_META[id];
+    const model =
+      settings.providers[id]?.model?.trim() ||
+      meta?.suggestedModels[0] ||
+      '';
+    if (!model) continue;
+    push(
+      {
+        provider: id,
+        apiKey: '',
+        model,
+        baseUrl: '',
+        useEnvKey: true,
+      },
+      id,
+      model,
+    );
+  }
+
+  // 3. Other client-configured providers in Settings.
+  //    For key-based providers, a pasted API key means it's ready.
+  //    For keyless providers (ollama/custom) we must NOT assume the default
+  //    localhost URL is live — only include them when the user explicitly
+  //    selected them as the active provider (server-configured ollama is
+  //    already handled via env in step 2).
+  for (const pid of Object.keys(settings.providers) as AIProviderId[]) {
+    if (seen.has(pid)) continue;
+    const cfg = settings.providers[pid];
+    const meta = AI_PROVIDER_META[pid];
+    let clientConfigured: boolean;
+    if (meta.needsKey) {
+      clientConfigured = Boolean(cfg.apiKey.trim());
+    } else {
+      clientConfigured = pid === settings.activeProvider;
+    }
+    if (!clientConfigured) continue;
+    push(
+      {
+        provider: pid,
+        apiKey: cfg.apiKey.trim(),
+        model: cfg.model.trim(),
+        baseUrl: cfg.baseUrl.trim(),
+      },
+      pid,
+      cfg.model.trim(),
+    );
+  }
+
+  return candidates;
+}
+
+interface FailoverGenOptions {
+  settings: AIProviderSettings;
+  serverHealth?: ServerAIHealth | null;
+  signal?: AbortSignal;
+  onActivity?: (activity: GenerationActivity) => void;
+}
+
+/**
+ * Calls the AI for one batch by hitting ALL provider candidates IN PARALLEL
+ * (so Gemini, Groq and OpenRouter are queried simultaneously instead of
+ * waiting turn-by-turn). As each settles, its success/failure is written to the
+ * live activity log. Questions from every responding provider are merged
+ * (deduped by prompt stem) up to `minCount`, each tagged with its source.
+ *
+ * This both saves wall-clock time and makes the paper resilient: if one API is
+ * rate-limited/empty, the others still deliver questions for the batch.
+ */
+async function generateWithFailover<T>(
+  prompt: string,
+  candidates: ProviderCandidate[],
+  opts: FailoverGenOptions,
+  minCount: number,
+  parse: (text: string) => { items: T[]; warnings: string[] },
+): Promise<{
+  items: Array<{ item: T; provider: AIProviderId; model: string }>;
+  warnings: string[];
+}> {
+  if (candidates.length === 0) {
+    throw new Error('No AI providers are configured.');
+  }
+
+  // Pre-seed a "pending" row for every candidate so the UI immediately shows
+  // that all providers are being called concurrently (not one-by-one).
+  for (const candidate of candidates) {
+    ensureActivity(opts.onActivity, candidate.id, candidate.model);
+  }
+
+  const tasks = candidates.map(async (candidate) => {
+    if (opts.signal?.aborted) throw new Error('Generation cancelled.');
+    try {
+      const reply = await callServerAIRaw(
+        prompt,
+        candidate.override,
+        true,
+        opts.signal,
+      );
+      const parsed = parse(reply.text);
+      recordActivity(opts.onActivity, candidate.id, candidate.model, {
+        status: 'success',
+        produced: 0,
+      });
+      return {
+        items: parsed.items.map((item) => ({
+          item,
+          provider: reply.provider,
+          model: reply.model,
+        })),
+        warnings: parsed.warnings,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AI request failed';
+      recordActivity(opts.onActivity, candidate.id, candidate.model, {
+        status: 'failed',
+        produced: 0,
+        note: msg,
+      });
+      return null;
+    }
+  });
+
+  const settled = await Promise.all(tasks);
+  const results = settled.filter(
+    (r): r is {
+      items: Array<{ item: T; provider: AIProviderId; model: string }>;
+      warnings: string[];
+    } => r !== null && r.items.length > 0,
+  );
+
+  if (results.length === 0) {
+    throw new Error('All AI providers failed or returned no questions.');
+  }
+
+  // Merge questions from every provider that responded (deduped by prompt
+  // stem), capped at the requested count, preserving each item's source.
+  const seen = new Set<string>();
+  const merged: Array<{ item: T; provider: AIProviderId; model: string }> = [];
+  const warnings: string[] = [];
+
+  for (const r of results) {
+    warnings.push(...r.warnings);
+    for (const entry of r.items) {
+      const stem = stemOf(entry.item);
+      if (seen.has(stem)) continue;
+      seen.add(stem);
+      merged.push(entry);
+      if (merged.length >= minCount) break;
+    }
+    if (merged.length >= minCount) break;
+  }
+
+  return { items: merged, warnings };
+}
+
+/** Extracts a stable de-duplication key from a parsed item (prompt stem). */
+function stemOf(item: unknown): string {
+  const prompt = (item as { prompt?: unknown })?.prompt;
+  return String(prompt ?? JSON.stringify(item)).slice(0, 90);
+}
+
+/**
+ * Plans how to divide a section's syllabus across providers. Asks the primary
+ * provider to split it into `parts` distinct sub-areas; falls back to a
+ * deterministic split if the planner call fails or returns too few parts.
+ */
+async function planSyllabusParts(
+  blueprint: ExamBlueprint,
+  section: BlueprintSection,
+  parts: number,
+  candidates: ProviderCandidate[],
+  opts: FailoverGenOptions,
+): Promise<string[]> {
+  const fallback = splitSyllabusFallback(section.syllabus, parts);
+  if (parts <= 1) return fallback;
+
+  try {
+    const prompt = buildSyllabusSplitPrompt(
+      blueprint.name,
+      section.name,
+      section.syllabus,
+      parts,
+    );
+    const reply = await callServerAIRaw(
+      prompt,
+      candidates[0].override,
+      true,
+      opts.signal,
+    );
+    const parsed = parseSyllabusSplit(reply.text, parts);
+    if (parsed.length === parts) return parsed;
+    // Partial planner output: keep parsed parts, fill the rest from fallback.
+    return Array.from({ length: parts }, (_, i) => parsed[i] ?? fallback[i]);
+  } catch {
+    return fallback;
+  }
+}
+
+/** Deterministic shuffle (Fisher–Yates) so assembly is random but stable. */
+function shuffle<T>(list: T[]): T[] {
+  const arr = [...list];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+/**
+ * Generates questions for ONE provider over its assigned syllabus part, in
+ * batches of 15, tagging each question with its source. Best-effort: returns
+ * whatever it could gather even if some batches fail.
+ */
+async function generateForProvider(
+  blueprint: ExamBlueprint,
+  section: BlueprintSection,
+  targetSectionId: string,
+  candidate: ProviderCandidate,
+  part: string,
+  count: number,
+  opts: FailoverGenOptions,
+): Promise<TestQuestion[]> {
+  const collected: TestQuestion[] = [];
+  // Scale the section's real type mix up to the requested (overage) count.
+  const baseMix = section.questionMix.filter((m) => m.count > 0);
+  const baseTotal = baseMix.reduce((s, m) => s + m.count, 0) || 1;
+  const scaledMix = baseMix.map((m) => ({
+    ...m,
+    count: Math.max(1, Math.round((m.count / baseTotal) * count)),
+  }));
+  const scaledSection: BlueprintSection = { ...section, questionMix: scaledMix };
+  const batches = planSectionBatches(scaledSection, 15);
+
+  for (const batch of batches) {
+    if (opts.signal?.aborted) throw new Error('Generation cancelled.');
+    const avoidStems = collected
+      .slice(-20)
+      .map((q) => `[${q.topic}] ${q.prompt.slice(0, 90)}`);
+    const prompt = buildSectionPrompt(blueprint, scaledSection, {
+      batchIndex: batch.batchIndex,
+      totalBatches: batch.totalBatches,
+      countOverride: batch.totalCount,
+      mixOverride: batch.mix,
+      avoidStems,
+      syllabusOverride: part,
+      focusNote: part,
+    });
+    try {
+      const reply = await callServerAIRaw(
+        prompt,
+        candidate.override,
+        true,
+        opts.signal,
+      );
+      recordActivity(opts.onActivity, candidate.id, candidate.model, {
+        status: 'success',
+        produced: 0,
+      });
+      const parsed = parseAIQuestionsResponse(reply.text, scaledSection, targetSectionId);
+      const tagged = parsed.questions.map((q) => ({
+        ...q,
+        sourceProvider: reply.provider,
+        sourceModel: reply.model,
+      }));
+      creditQuestions(opts.onActivity, reply.provider, reply.model, tagged.length);
+      collected.push(...tagged);
+    } catch (err) {
+      recordActivity(opts.onActivity, candidate.id, candidate.model, {
+        status: 'failed',
+        produced: 0,
+        note: err instanceof Error ? err.message : 'AI request failed',
+      });
+    }
+  }
+  return collected;
+}
+
+/**
+ * Syllabus-split generation: divides the syllabus across providers (AI-planned
+ * with deterministic fallback), has each provider generate its part with +20%
+ * overage IN PARALLEL, then pools, dedups, shuffles and slices to the exact
+ * target. Returns the final tagged questions for the section.
+ */
+async function generateSectionWithSplit(
+  blueprint: ExamBlueprint,
+  section: BlueprintSection,
+  targetSectionId: string,
+  totalCount: number,
+  candidates: ProviderCandidate[],
+  opts: FailoverGenOptions,
+): Promise<TestQuestion[]> {
+  const parts = candidates.length;
+  const plan = await planSyllabusParts(blueprint, section, parts, candidates, opts);
+
+  // +20% overage, distributed across providers (at least 1 each).
+  const overageTotal = Math.ceil(totalCount * 1.2);
+  const perProvider = Math.max(
+    1,
+    Math.ceil(overageTotal / parts),
+  );
+
+  for (const c of candidates) {
+    ensureActivity(opts.onActivity, c.id, c.model);
+  }
+
+  const perProviderResults = await Promise.all(
+    candidates.map((c, i) =>
+      generateForProvider(
+        blueprint,
+        section,
+        targetSectionId,
+        c,
+        plan[i] ?? section.syllabus,
+        perProvider,
+        opts,
+      ),
+    ),
+  );
+
+  // Pool -> dedup by stem -> shuffle -> slice to exact target.
+  const seen = new Set<string>();
+  const pooled: TestQuestion[] = [];
+  for (const list of perProviderResults) {
+    for (const q of list) {
+      const stem = q.prompt.slice(0, 90);
+      if (seen.has(stem)) continue;
+      seen.add(stem);
+      pooled.push(q);
+    }
+  }
+
+  return shuffle(pooled).slice(0, totalCount);
+}
+
+/**
+ * Ensures a "pending" row exists for a provider without counting a call.
+ * Used to pre-seed the log so concurrent calls are visible immediately.
+ */
+function ensureActivity(
+  emit: ((activity: GenerationActivity) => void) | undefined,
+  provider: AIProviderId,
+  model: string,
+): void {
+  if (!emit) return;
+  if (!activityStore.has(provider)) {
+    activityStore.set(provider, {
+      provider,
+      label: AI_PROVIDER_META[provider]?.label ?? provider,
+      model,
+      status: 'pending',
+      questionsProduced: 0,
+      calls: 0,
+      failures: 0,
+    });
+    emit(Array.from(activityStore.values()));
+  }
+}
+
+/**
+ * Records a provider attempt into the activity log and emits the updated copy.
+ * `produced` adds to the running question count for that provider.
+ */
+function recordActivity(
+  emit: ((activity: GenerationActivity) => void) | undefined,
+  provider: AIProviderId,
+  model: string,
+  update: {
+    status: ProviderActivityStatus;
+    produced: number;
+    note?: string;
+  },
+): void {
+  if (!emit) return;
+  const existing = activityStore.get(provider);
+  const entry: ProviderActivityEntry = existing ?? {
+    provider,
+    label: AI_PROVIDER_META[provider]?.label ?? provider,
+    model,
+    status: 'pending',
+    questionsProduced: 0,
+    calls: 0,
+    failures: 0,
+  };
+  entry.model = model || entry.model;
+  entry.calls += 1;
+  entry.questionsProduced += update.produced;
+  if (update.status === 'failed') {
+    entry.failures += 1;
+    entry.status = 'failed';
+    entry.note = update.note;
+  } else if (update.status === 'success') {
+    entry.status = 'success';
+    entry.note = undefined;
+  }
+  activityStore.set(provider, entry);
+  emit(Array.from(activityStore.values()));
+}
+
+/**
+ * Per-run mutable store backing recordActivity. Reset at the start of each
+ * generation run via resetActivity().
+ */
+const activityStore = new Map<AIProviderId, ProviderActivityEntry>();
+
+function resetActivity(): void {
+  activityStore.clear();
+}
+
+/**
+ * Adds `count` ACCEPTED questions to a provider's tally. Called only after a
+ * batch's questions are deduplicated and kept, so the activity log matches the
+ * real paper instead of counting rejected/short responses.
+ */
+function creditQuestions(
+  emit: ((activity: GenerationActivity) => void) | undefined,
+  provider: AIProviderId,
+  model: string,
+  count: number,
+): void {
+  if (!emit || count <= 0) return;
+  const existing = activityStore.get(provider);
+  const entry: ProviderActivityEntry = existing ?? {
+    provider,
+    label: AI_PROVIDER_META[provider]?.label ?? provider,
+    model,
+    status: 'success',
+    questionsProduced: 0,
+    calls: 1,
+    failures: 0,
+  };
+  entry.questionsProduced += count;
+  entry.status = 'success';
+  entry.note = undefined;
+  activityStore.set(provider, entry);
+  emit(Array.from(activityStore.values()));
+}
+
+interface ProxyCompletionResponse {
+  ok: boolean;
+  text?: string;
+  provider?: AIProviderId;
+  model?: string;
+  error?: string;
+}
+
+type ProviderOverride = {
+  provider: AIProviderId;
+  apiKey: string;
+  model: string;
+  baseUrl: string;
+  useEnvKey?: boolean;
+};
+
+interface ProviderCandidate {
+  id: AIProviderId;
+  override: ProviderOverride | null;
+  model: string;
+}
+
+async function callServerAIRaw(
+  prompt: string,
+  providerOverride: ProviderOverride | null,
+  expectJson = true,
+  signal?: AbortSignal,
+): Promise<{ text: string; provider: AIProviderId; model: string }> {
+  const res = await fetch('/api/ai-complete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({
+      prompt,
+      expectJson,
+      providerOverride,
+    }),
+  });
+
+  const data = (await res.json().catch(() => ({}))) as ProxyCompletionResponse;
+  if (!res.ok || !data.ok || !data.text) {
+    throw new Error(data.error || `AI generation failed (${res.status})`);
+  }
+
+  return {
+    text: data.text,
+    provider: data.provider ?? providerOverride?.provider ?? 'gemini',
+    model: data.model ?? providerOverride?.model ?? '',
+  };
+}
+
+async function callServerAI(
+  prompt: string,
+  settings: AIProviderSettings,
+  serverHealth?: ServerAIHealth | null,
+  expectJson = true,
+  signal?: AbortSignal,
+  providerOverride?: ProviderOverride | null,
+): Promise<{ text: string; provider: AIProviderId; model: string }> {
+  const override =
+    providerOverride !== undefined
+      ? providerOverride
+      : buildClientOverride(settings, serverHealth);
+
+  return callServerAIRaw(prompt, override, expectJson, signal);
+}
+
+export async function testAIConnection(
+  settings: AIProviderSettings,
+): Promise<string> {
+  const activeCfg = settings.providers[settings.activeProvider];
+  const res = await fetch('/api/test-connection', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      providerOverride: {
+        provider: settings.activeProvider,
+        apiKey: activeCfg.apiKey.trim(),
+        model: activeCfg.model.trim(),
+        baseUrl: activeCfg.baseUrl.trim(),
+      },
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as ProxyCompletionResponse;
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || `Connection failed (${res.status})`);
+  }
+  return `${data.provider ?? settings.activeProvider} (${data.model ?? activeCfg.model})`;
+}
+
+async function verifyQuestionKeys(
+  questions: TestQuestion[],
+  settings: AIProviderSettings,
+  serverHealth?: ServerAIHealth | null,
+  signal?: AbortSignal,
+): Promise<TestQuestion[]> {
+  if (questions.length === 0) return questions;
+
+  // Verify in chunks of 15 so prompt/response stay accurate
+  const updated = [...questions];
+  for (let start = 0; start < questions.length; start += 15) {
+    const slice = questions.slice(start, start + 15);
+    const itemsForCheck = slice.map((q, idx) => ({
+      index: idx,
+      type: q.type,
+      prompt: q.prompt,
+      options: q.options,
+    }));
+
+    const verifyPrompt = `Independently solve each question below WITHOUT guessing. Return ONLY JSON:
+{"answers":[{"index":0,"correctOptions":["A"],"numericalAnswer":null}]}
+Questions:
+${JSON.stringify(itemsForCheck)}`;
+
+    try {
+      const reply = await callServerAI(
+        verifyPrompt,
+        settings,
+        serverHealth,
+        true,
+        signal,
+      );
+      const parsed = JSON.parse(
+        reply.text.replace(/```(?:json)?|```/g, '').trim(),
+      ) as {
+        answers?: Array<{
+          index: number;
+          correctOptions?: string[];
+          numericalAnswer?: number | null;
+        }>;
+      };
+      const byIdx = new Map<
+        number,
+        { correctOptions?: string[]; numericalAnswer?: number | null }
+      >();
+      parsed.answers?.forEach((a) => byIdx.set(a.index, a));
+
+      slice.forEach((q, localIdx) => {
+        const checked = byIdx.get(localIdx);
+        if (!checked) return;
+        if (q.type === 'numerical' && typeof checked.numericalAnswer === 'number') {
+          const tol = Math.max(0.05, q.numericalTolerance ?? 0.05);
+          const matches =
+            q.numericalAnswer !== undefined &&
+            Math.abs(checked.numericalAnswer - q.numericalAnswer) <= tol;
+          updated[start + localIdx] = { ...q, verified: matches };
+        } else if (
+          q.type !== 'numerical' &&
+          Array.isArray(checked.correctOptions)
+        ) {
+          const a = [...q.correctOptions].sort().join(',');
+          const b = [...checked.correctOptions]
+            .map((x) => x.toUpperCase())
+            .sort()
+            .join(',');
+          updated[start + localIdx] = { ...q, verified: a === b };
+        }
+      });
+    } catch {
+      // Verification is best-effort; keep questions intact
+    }
+  }
+
+  return updated;
+}
+
+export interface GenerationProgress {
+  sectionIndex: number;
+  totalSections: number;
+  sectionName: string;
+  batchIndex: number;
+  totalBatches: number;
+  generatedInSection: number;
+  targetInSection: number;
+  totalGenerated: number;
+  totalTarget: number;
+  stage: 'generating' | 'verifying' | 'done';
+}
+
+export type ProviderActivityStatus = 'pending' | 'success' | 'failed' | 'fallback';
+
+export interface ProviderActivityEntry {
+  provider: AIProviderId;
+  label: string;
+  model: string;
+  status: ProviderActivityStatus;
+  questionsProduced: number;
+  calls: number;
+  failures: number;
+  note?: string;
+}
+
+/**
+ * Live log of which provider produced / failed to produce questions during a
+ * generation run. Passed to the UI via onActivity so the user can watch each
+ * API respond, fail, and fill its quota in real time.
+ */
+export type GenerationActivity = ProviderActivityEntry[];
+
+export async function topUpTestQuestions(
+  test: GeneratedTest,
+  blueprint: ExamBlueprint,
+  settings: AIProviderSettings,
+  options?: {
+    serverHealth?: ServerAIHealth | null;
+    signal?: AbortSignal;
+    onActivity?: (activity: GenerationActivity) => void;
+  },
+): Promise<{ test: GeneratedTest; warnings: string[] }> {
+  const warnings: string[] = [];
+  let changed = false;
+  resetActivity();
+  const candidates = buildProviderCandidates(settings, options?.serverHealth);
+  const failoverOpts: FailoverGenOptions = {
+    settings,
+    serverHealth: options?.serverHealth,
+    signal: options?.signal,
+    onActivity: options?.onActivity,
+  };
+  const sections = await Promise.all(
+    test.sections.map(async (sec) => {
+    const bpSection = blueprint.sections.find(
+      (b) => b.id === sec.blueprintSectionId,
+    );
+    if (!bpSection) return sec;
+    const target = getSectionTotalQuestions(bpSection);
+    const have = sec.questions.length;
+    if (have >= target) return sec;
+
+    let collected = [...sec.questions];
+    let topUpRounds = 0;
+    while (collected.length < target && topUpRounds < 6) {
+      topUpRounds += 1;
+      const missing = target - collected.length;
+      const existingStems = new Set(
+        collected.map((q) => q.prompt.slice(0, 90)),
+      );
+      const avoidStems = collected
+        .slice(-20)
+        .map((q) => `[${q.topic}] ${q.prompt.slice(0, 90)}`);
+      const prompt = buildSectionPrompt(blueprint, bpSection, {
+        batchIndex: 0,
+        totalBatches: 1,
+        countOverride: missing,
+        mixOverride: bpSection.questionMix.filter((m) => m.count > 0),
+        avoidStems,
+      });
+
+      const before = collected.length;
+      try {
+        const result = await generateWithFailover(
+          prompt,
+          candidates,
+          failoverOpts,
+          missing,
+          (text) => {
+            const parsed = parseAIQuestionsResponse(
+              text,
+              bpSection,
+              sec.id,
+            );
+            return { items: parsed.questions, warnings: parsed.warnings };
+          },
+        );
+        const fresh = result.items
+          .filter((e) => !existingStems.has(e.item.prompt.slice(0, 90)))
+          .map((e) => ({
+            ...e.item,
+            sourceProvider: e.provider,
+            sourceModel: e.model,
+          }));
+        if (fresh.length > 0) {
+          changed = true;
+          const perProvider = new Map<AIProviderId, { model: string; count: number }>();
+          for (const e of result.items) {
+            if (existingStems.has(e.item.prompt.slice(0, 90))) continue;
+            const prev = perProvider.get(e.provider);
+            perProvider.set(e.provider, {
+              model: e.model,
+              count: (prev?.count ?? 0) + 1,
+            });
+          }
+          for (const [pid, info] of perProvider) {
+            creditQuestions(options?.onActivity, pid, info.model, info.count);
+          }
+          collected = collected.concat(fresh);
+          warnings.push(
+            ...result.warnings.map((w) => `[${bpSection.name}] ${w}`),
+          );
+        }
+      } catch (err) {
+        warnings.push(
+          `[${bpSection.name}] top-up round ${topUpRounds} failed: ${
+            err instanceof Error ? err.message : 'unknown error'
+          }`,
+        );
+      }
+
+      if (collected.length === before) break;
+    }
+
+    if (collected.length === have) {
+      warnings.push(
+        `[${bpSection.name}] top-up returned no new questions.`,
+      );
+      return sec;
+    }
+    if (collected.length < target) {
+      warnings.push(
+        `[${bpSection.name}] only ${collected.length}/${target} questions available after top-up.`,
+      );
+    }
+    return { ...sec, questions: collected };
+    }),
+  );
+
+  if (!changed) return { test, warnings };
+  return { test: { ...test, sections }, warnings };
+}
+
+export async function generateTestWithAI(
+  blueprint: ExamBlueprint,
+  settings: AIProviderSettings,
+  customTitle: string,
+  options?: {
+    serverHealth?: ServerAIHealth | null;
+    signal?: AbortSignal;
+    onProgress?: (progress: GenerationProgress) => void;
+    onPartialSection?: (sectionsSoFar: TestSectionData[]) => void;
+    onActivity?: (activity: GenerationActivity) => void;
+    /**
+     * Restricts QUESTION GENERATION to these providers. When omitted/empty,
+     * all configured providers are used. The syllabus split still divides the
+     * syllabus automatically across the chosen providers.
+     */
+    allowedProviders?: AIProviderId[];
+  },
+): Promise<{ test: GeneratedTest; warnings: string[] }> {
+  const sections: TestSectionData[] = [];
+  const allWarnings: string[] = [];
+  const totalTarget = getBlueprintTotalQuestions(blueprint);
+  let totalGenerated = 0;
+  let usedProvider: AIProviderId =
+    options?.serverHealth?.provider ?? settings.activeProvider;
+  let usedModel =
+    options?.serverHealth?.model ??
+    settings.providers[settings.activeProvider].model;
+
+  resetActivity();
+  const allCandidates = buildProviderCandidates(settings, options?.serverHealth);
+  // Filter to the user's chosen providers for question generation (syllabus
+  // split then divides automatically across whatever remains).
+  const allowed = options?.allowedProviders?.filter(Boolean) ?? [];
+  const candidates =
+    allowed.length > 0
+      ? allCandidates.filter((c) => allowed.includes(c.id))
+      : allCandidates;
+  if (candidates.length === 0) {
+    throw new Error(
+      'None of the selected providers are configured. Add a key in AI Settings or pick different providers.',
+    );
+  }
+  const failoverOpts: FailoverGenOptions = {
+    settings,
+    serverHealth: options?.serverHealth,
+    signal: options?.signal,
+    onActivity: options?.onActivity,
+  };
+
+  for (let i = 0; i < blueprint.sections.length; i++) {
+    const bpSection: BlueprintSection = blueprint.sections[i];
+    const targetSectionId = `sec-${Date.now().toString(36)}-${i}`;
+    const totalCount = getSectionTotalQuestions(bpSection);
+    if (totalCount <= 0) continue;
+
+    const batches = planSectionBatches(bpSection, 15);
+    let collected: TestQuestion[] = [];
+
+    // If we have 2+ providers and a real syllabus, split the syllabus across
+    // providers (AI-planned) and generate each part in parallel with +20%
+    // overage, then assemble a deduped, shuffled, exact-count paper. This
+    // minimises near-duplicate questions from a single over-loaded provider.
+    const useSplit =
+      candidates.length >= 2 &&
+      (bpSection.syllabus?.trim().length ?? 0) > 0 &&
+      totalCount >= candidates.length;
+
+    if (useSplit) {
+      options?.onProgress?.({
+        sectionIndex: i,
+        totalSections: blueprint.sections.length,
+        sectionName: bpSection.name,
+        batchIndex: 0,
+        totalBatches: 1,
+        generatedInSection: 0,
+        targetInSection: totalCount,
+        totalGenerated,
+        totalTarget,
+        stage: 'generating',
+      });
+
+      collected = await generateSectionWithSplit(
+        blueprint,
+        bpSection,
+        targetSectionId,
+        totalCount,
+        candidates,
+        failoverOpts,
+      );
+      totalGenerated += collected.length;
+      if (collected.length < totalCount) {
+        allWarnings.push(
+          `[${bpSection.name}] split generation produced ${collected.length}/${totalCount} questions.`,
+        );
+      }
+    }
+
+    for (const batch of !useSplit ? batches : []) {
+      if (options?.signal?.aborted) {
+        throw new Error('Generation cancelled.');
+      }
+
+      options?.onProgress?.({
+        sectionIndex: i,
+        totalSections: blueprint.sections.length,
+        sectionName: bpSection.name,
+        batchIndex: batch.batchIndex,
+        totalBatches: batch.totalBatches,
+        generatedInSection: collected.length,
+        targetInSection: totalCount,
+        totalGenerated,
+        totalTarget,
+        stage: 'generating',
+      });
+
+      const avoidStems = collected
+        .slice(-20)
+        .map((q) => `[${q.topic}] ${q.prompt.slice(0, 90)}`);
+
+      const prompt = buildSectionPrompt(blueprint, bpSection, {
+        batchIndex: batch.batchIndex,
+        totalBatches: batch.totalBatches,
+        countOverride: batch.totalCount,
+        mixOverride: batch.mix,
+        avoidStems,
+      });
+
+      try {
+        const result = await generateWithFailover(
+          prompt,
+          candidates,
+          failoverOpts,
+          batch.totalCount,
+          (text) => {
+            const parsed = parseAIQuestionsResponse(
+              text,
+              bpSection,
+              targetSectionId,
+            );
+            return { items: parsed.questions, warnings: parsed.warnings };
+          },
+        );
+        const tagged = result.items.map((e) => ({
+          ...e.item,
+          sourceProvider: e.provider,
+          sourceModel: e.model,
+        }));
+        // Credit accepted questions to each provider's tally.
+        const perProvider = new Map<AIProviderId, { model: string; count: number }>();
+        for (const e of result.items) {
+          const prev = perProvider.get(e.provider);
+          perProvider.set(e.provider, {
+            model: e.model,
+            count: (prev?.count ?? 0) + 1,
+          });
+        }
+        for (const [pid, info] of perProvider) {
+          creditQuestions(options?.onActivity, pid, info.model, info.count);
+          usedProvider = pid;
+          usedModel = info.model;
+        }
+        collected = collected.concat(tagged);
+        totalGenerated += tagged.length;
+        allWarnings.push(
+          ...result.warnings.map((w) => `[${bpSection.name}] ${w}`),
+        );
+      } catch (err) {
+        if (options?.signal?.aborted) {
+          throw new Error('Generation cancelled.');
+        }
+        throw new Error(
+          `Section "${bpSection.name}" failed: ${
+            err instanceof Error ? err.message : 'Generation failed'
+          }`,
+        );
+      }
+    }
+
+    // Shortfall recovery: keep topping up (all providers in parallel) until the
+    // section reaches its target or no forward progress is made. Runs for BOTH
+    // the split and the standard path, so a provider that fails mid-way still
+    // gets its missing questions filled by the others.
+    let topUpRounds = 0;
+    while (collected.length < totalCount && topUpRounds < 8) {
+      topUpRounds += 1;
+      const missing = totalCount - collected.length;
+      const existingStems = new Set(
+        collected.map((q) => q.prompt.slice(0, 90)),
+      );
+      const avoidStems = collected
+        .slice(-20)
+        .map((q) => `[${q.topic}] ${q.prompt.slice(0, 90)}`);
+      const topUpPrompt = buildSectionPrompt(blueprint, bpSection, {
+        batchIndex: 0,
+        totalBatches: 1,
+        countOverride: missing,
+        mixOverride: bpSection.questionMix.filter((m) => m.count > 0),
+        avoidStems,
+      });
+
+      const before = collected.length;
+      try {
+        const result = await generateWithFailover(
+          topUpPrompt,
+          candidates,
+          failoverOpts,
+          missing,
+          (text) => {
+            const parsed = parseAIQuestionsResponse(
+              text,
+              bpSection,
+              targetSectionId,
+            );
+            return { items: parsed.questions, warnings: parsed.warnings };
+          },
+        );
+        const fresh = result.items
+          .filter((e) => !existingStems.has(e.item.prompt.slice(0, 90)))
+          .map((e) => ({
+            ...e.item,
+            sourceProvider: e.provider,
+            sourceModel: e.model,
+          }));
+        const perProvider = new Map<AIProviderId, { model: string; count: number }>();
+        for (const e of result.items) {
+          if (existingStems.has(e.item.prompt.slice(0, 90))) continue;
+          const prev = perProvider.get(e.provider);
+          perProvider.set(e.provider, {
+            model: e.model,
+            count: (prev?.count ?? 0) + 1,
+          });
+        }
+        for (const [pid, info] of perProvider) {
+          creditQuestions(options?.onActivity, pid, info.model, info.count);
+          usedProvider = pid;
+          usedModel = info.model;
+        }
+        collected = collected.concat(fresh);
+        totalGenerated += fresh.length;
+        allWarnings.push(
+          ...result.warnings.map((w) => `[${bpSection.name}] ${w}`),
+        );
+      } catch (err) {
+        if (options?.signal?.aborted) {
+          throw new Error('Generation cancelled.');
+        }
+        allWarnings.push(
+          `[${bpSection.name}] top-up round ${topUpRounds} failed: ${
+            err instanceof Error ? err.message : 'unknown error'
+          }`,
+        );
+      }
+
+      // No forward progress -> stop retrying to avoid an infinite loop.
+      if (collected.length === before) break;
+    }
+
+    if (collected.length < totalCount) {
+      allWarnings.push(
+        `[${bpSection.name}] only ${collected.length}/${totalCount} questions could be generated across all providers.`,
+      );
+    }
+
+    if (settings.verifyAnswers && collected.length > 0) {
+      options?.onProgress?.({
+        sectionIndex: i,
+        totalSections: blueprint.sections.length,
+        sectionName: bpSection.name,
+        batchIndex: batches.length - 1,
+        totalBatches: batches.length,
+        generatedInSection: collected.length,
+        targetInSection: totalCount,
+        totalGenerated,
+        totalTarget,
+        stage: 'verifying',
+      });
+      collected = await verifyQuestionKeys(
+        collected,
+        settings,
+        options?.serverHealth,
+        options?.signal,
+      );
+    }
+
+    sections.push({
+      id: targetSectionId,
+      blueprintSectionId: bpSection.id,
+      name: bpSection.name,
+      timeLimitMinutes: bpSection.timeLimitMinutes,
+      questions: collected,
+    });
+    options?.onPartialSection?.(sections);
+
+    options?.onProgress?.({
+      sectionIndex: i,
+      totalSections: blueprint.sections.length,
+      sectionName: bpSection.name,
+      batchIndex: batches.length - 1,
+      totalBatches: batches.length,
+      generatedInSection: collected.length,
+      targetInSection: totalCount,
+      totalGenerated,
+      totalTarget,
+      stage: 'done',
+    });
+  }
+
+  if (sections.length === 0) {
+    throw new Error('Blueprint has 0 questions across all sections.');
+  }
+
+  const totalTimeMinutes =
+    blueprint.timingMode === 'sectional'
+      ? sections.reduce((sum, s) => sum + s.timeLimitMinutes, 0)
+      : blueprint.totalTimeMinutes;
+
+  const sourceMap: Record<AIProviderId, TestSource> = {
+    gemini: 'api_gemini',
+    groq: 'api_groq',
+    openrouter: 'api_openrouter',
+    nvidia: 'api_nvidia',
+    ollama: 'api_ollama',
+    custom: 'api_custom',
+  };
+
+  const test: GeneratedTest = {
+    id: `test-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    blueprintId: blueprint.id,
+    title: customTitle.trim() || `${blueprint.name} — Mock`,
+    timingMode: blueprint.timingMode,
+    totalTimeMinutes,
+    enableCalculator: blueprint.enableCalculator,
+    hideTopicTagsDuringTest: blueprint.hideTopicTagsDuringTest,
+    strictMode: blueprint.strictMode,
+    source: sourceMap[usedProvider],
+    modelUsed: usedModel,
+    sections,
+    createdAt: new Date().toISOString(),
+  };
+
+  return { test, warnings: allWarnings };
+}
