@@ -458,6 +458,14 @@ export function createAIMiddleware(rootDir = process.cwd()) {
 
     if (req.method === 'GET' && pathname === '/api/health') {
       const resolved = resolveServerProvider(env, null);
+      // Non-sensitive diagnostic: which key env vars are present (booleans
+      // only, never the secret values) so "no keys" issues are debuggable.
+      const envPresent = {
+        GEMINI_API_KEY: Boolean(env.GEMINI_API_KEY?.trim()),
+        GROQ_API_KEY: Boolean(env.GROQ_API_KEY?.trim()),
+        OPENROUTER_API_KEY: Boolean(env.OPENROUTER_API_KEY?.trim()),
+        NVIDIA_API_KEY: Boolean(env.NVIDIA_API_KEY?.trim()),
+      };
       return sendJson(res, 200, {
         ready: resolved.ready,
         source: resolved.source,
@@ -465,6 +473,7 @@ export function createAIMiddleware(rootDir = process.cwd()) {
         providerLabel: resolved.providerLabel,
         model: resolved.model,
         configuredProviders: resolved.configuredProviders || [],
+        envPresent,
       });
     }
 
