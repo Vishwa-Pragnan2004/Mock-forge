@@ -325,22 +325,34 @@ async function generateWithFailover<T>(
     throw new Error('All AI providers failed or returned no questions.');
   }
 
-  // Merge questions from every provider that responded (deduped by prompt
-  // stem), capped at the requested count, preserving each item's source.
+  // Merge questions from every provider that responded, ROUND-ROBIN across
+  // providers (one from each in turn) so no single fast provider starves the
+  // others. Deduped by prompt stem, capped at the requested count, preserving
+  // each item's source. This ensures OpenRouter/NVIDIA actually contribute
+  // instead of being dropped once Gemini/Groq fill the batch.
   const seen = new Set<string>();
   const merged: Array<{ item: T; provider: AIProviderId; model: string }> = [];
   const warnings: string[] = [];
+  for (const r of results) warnings.push(...r.warnings);
 
-  for (const r of results) {
-    warnings.push(...r.warnings);
-    for (const entry of r.items) {
-      const stem = stemOf(entry.item);
-      if (seen.has(stem)) continue;
-      seen.add(stem);
-      merged.push(entry);
+  // Per-provider queues of not-yet-added entries.
+  const queues = results.map((r) => [...r.items]);
+  let progressed = true;
+  while (merged.length < minCount && progressed) {
+    progressed = false;
+    for (const q of queues) {
       if (merged.length >= minCount) break;
+      // Find the next non-duplicate entry for this provider.
+      while (q.length > 0) {
+        const entry = q.shift()!;
+        const stem = stemOf(entry.item);
+        if (seen.has(stem)) continue;
+        seen.add(stem);
+        merged.push(entry);
+        progressed = true;
+        break;
+      }
     }
-    if (merged.length >= minCount) break;
   }
 
   return { items: merged, warnings };
