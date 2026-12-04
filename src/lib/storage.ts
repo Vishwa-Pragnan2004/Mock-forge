@@ -30,7 +30,7 @@ export const DEFAULT_AI_SETTINGS: AIProviderSettings = {
     },
     openrouter: {
       apiKey: '',
-      model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+      model: 'baidu/ernie-5.5-flash-preview:free',
       baseUrl: 'https://openrouter.ai/api/v1',
     },
     nvidia: {
@@ -59,11 +59,12 @@ const RETIRED_MODEL_REPLACEMENTS: Record<string, string> = {
   'llama-3.3-70b-versatile': 'openai/gpt-oss-120b',
   'llama-3.1-8b-instant': 'openai/gpt-oss-20b',
   'qwen/qwen3-32b': 'qwen/qwen3.8-27b',
-  'meta-llama/llama-3.3-70b-instruct:free': 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
-  'google/gemma-3-27b-it:free': 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
-  'google/gemma-4-31b-it:free': 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
-  'nvidia/nemotron-3-ultra-550b-a55b:free': 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
-  'deepseek/deepseek-r1:free': 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+  'meta-llama/llama-3.3-70b-instruct:free': 'baidu/ernie-5.5-flash-preview:free',
+  'google/gemma-3-27b-it:free': 'baidu/ernie-5.5-flash-preview:free',
+  'google/gemma-4-31b-it:free': 'baidu/ernie-5.5-flash-preview:free',
+  'nvidia/nemotron-3-ultra-550b-a55b:free': 'baidu/ernie-5.5-flash-preview:free',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free': 'baidu/ernie-5.5-flash-preview:free',
+  'deepseek/deepseek-r1:free': 'baidu/ernie-5.5-flash-preview:free',
 };
 
 function migrateModelId(model: string | undefined, fallback: string): string {

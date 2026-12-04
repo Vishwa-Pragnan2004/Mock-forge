@@ -13,7 +13,7 @@ const PROVIDER_LABELS = {
 const DEFAULT_MODELS = {
   gemini: 'gemini-3.5-flash',
   groq: 'openai/gpt-oss-120b',
-  openrouter: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+  openrouter: 'baidu/ernie-5.5-flash-preview:free',
   nvidia: 'minimaxai/minimax-m3.1-flash',
   ollama: 'qwen2.5:7b',
   custom: '',
@@ -30,10 +30,10 @@ const DEFAULT_URLS = {
 
 // Free OpenRouter models tried in order when the primary model is empty or
 // rate-limited. Same API key / shared free pool, but a different model pool.
-// Ordered light/fast & reliable first; the heavy 550B is a last resort.
+// Fast non-reasoning models first (fit Vercel's timeout); reasoning models last.
 const OPENROUTER_MODEL_FALLBACKS = [
   'nvidia/nemotron-3.5-lightning:free',
-  'baidu/ernie-5.5-flash-preview:free',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
   'nvidia/nemotron-3-ultra-550b-a55b:free',
 ];
 
@@ -334,10 +334,9 @@ async function callUpstreamAI(config, prompt, expectJson) {
           body.response_format = { type: 'json_object' };
         }
         // Bound output so responses finish cleanly instead of being truncated
-        // mid-JSON. Reasoning models (OpenRouter nemotron) need extra headroom.
+        // mid-JSON. Reasoning models need extra headroom.
         if (expectJson) {
-          body.max_tokens =
-            config.provider === 'openrouter' ? 8000 : 4000;
+          body.max_tokens = 4000;
         }
 
         const res = await fetch(url, {
