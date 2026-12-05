@@ -150,6 +150,13 @@ export interface TestAttempt {
   sectionRemainingSeconds: Record<string, number>;
   lockedSectionIds: string[];
   responses: Record<string, QuestionResponse>;
+  /** Cached AI performance analysis (computed once, reused on later views). */
+  aiAnalysis?: {
+    text: string;
+    provider: AIProviderId;
+    model: string;
+    generatedAt: string;
+  };
 }
 
 export interface AIProviderSettings {

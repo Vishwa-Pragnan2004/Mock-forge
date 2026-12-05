@@ -5,8 +5,59 @@ import type {
   QuestionOption,
   QuestionType,
   QuestionTypeMix,
+  TestAnalytics,
   TestQuestion,
 } from '../types/exam';
+
+/**
+ * Builds a prompt that asks an AI to analyse a completed attempt's performance
+ * from the already-computed analytics (scores, per-question time, topic and
+ * section breakdowns). Returns plain text (the AI's coaching analysis).
+ */
+export function buildPerformanceAnalysisPrompt(a: TestAnalytics): string {
+  const sectionLines = a.sections
+    .map(
+      (s) =>
+        `- ${s.sectionName}: ${s.correct}/${s.totalQuestions} correct, ${s.wrong} wrong, ${s.unattempted} skipped; score ${s.score}/${s.maxScore}; accuracy ${s.accuracyPercent}%; avg ${s.avgTimePerQuestionSeconds}s/question`,
+    )
+    .join('\n');
+
+  const topicLines = a.topics
+    .slice(0, 20)
+    .map(
+      (t) =>
+        `- [${t.sectionName}] ${t.topic}: ${t.correct}/${t.attempted} correct (${t.accuracyPercent}%), ${t.wrong} wrong, ${t.unattempted} skipped, avg ${t.avgTimeSeconds}s`,
+    )
+    .join('\n');
+
+  const bucketLine = `Fast-correct: ${a.buckets.fast_correct}, Slow-correct: ${a.buckets.slow_correct}, Rushed-mistakes: ${a.buckets.rushed_mistake}, Time-sinks: ${a.buckets.time_sink}, Quick-skips: ${a.buckets.quick_skip}`;
+
+  return `You are an expert exam coach analysing a student's mock test performance.
+Here is the COMPUTED data (do not invent numbers):
+
+TEST: ${a.testTitle}
+Score: ${a.score}/${a.maxScore} (${a.percentageScore}%)
+Accuracy: ${a.accuracyPercent}% | Attempted ${a.attempted}, Correct ${a.correct}, Wrong ${a.wrong}, Unattempted ${a.unattempted} of ${a.totalQuestions}
+Total time: ${a.totalTimeSpentSeconds}s | Avg ${a.avgTimePerQuestionSeconds}s/question
+Marks lost to negative marking: ${a.marksLostToNegative}
+
+SECTION BREAKDOWN:
+${sectionLines || '(none)'}
+
+TOPIC BREAKDOWN (weakest first):
+${topicLines || '(none)'}
+
+TIME EFFICIENCY:
+${bucketLine}
+
+Write a clear, motivating analysis in Markdown with these sections:
+1. **Overall Performance** — a short verdict on how they did.
+2. **Strengths** — topics/sections they did well in.
+3. **Weak Areas** — specific topics to improve, with why.
+4. **Time Management** — based on the time-efficiency buckets (rushing vs time sinks).
+5. **Action Plan** — 3-5 concrete next steps.
+Be specific and reference the actual numbers above. Keep it concise.`;
+}
 
 export function getSectionTotalQuestions(section: BlueprintSection): number {
   return section.questionMix.reduce((sum, m) => sum + Math.max(0, m.count), 0);

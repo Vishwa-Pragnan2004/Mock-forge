@@ -4,11 +4,13 @@ import type {
   BlueprintSection,
   ExamBlueprint,
   GeneratedTest,
+  TestAnalytics,
   TestQuestion,
   TestSectionData,
   TestSource,
 } from '../types/exam';
 import {
+  buildPerformanceAnalysisPrompt,
   buildSectionPrompt,
   buildSyllabusSplitPrompt,
   getBlueprintTotalQuestions,
@@ -734,6 +736,22 @@ export async function testAIConnection(
     throw new Error(data.error || `Connection failed (${res.status})`);
   }
   return `${data.provider ?? settings.activeProvider} (${data.model ?? activeCfg.model})`;
+}
+
+/**
+ * Asks a provider to analyse a completed attempt's performance from the
+ * computed analytics. Returns the AI's Markdown analysis plus which
+ * provider/model produced it (so the caller can cache it on the attempt).
+ */
+export async function generatePerformanceAnalysis(
+  analytics: TestAnalytics,
+  settings: AIProviderSettings,
+  serverHealth?: ServerAIHealth | null,
+  signal?: AbortSignal,
+): Promise<{ text: string; provider: AIProviderId; model: string }> {
+  const prompt = buildPerformanceAnalysisPrompt(analytics);
+  const override = buildClientOverride(settings, serverHealth);
+  return callServerAIRaw(prompt, override, false, signal);
 }
 
 async function verifyQuestionKeys(

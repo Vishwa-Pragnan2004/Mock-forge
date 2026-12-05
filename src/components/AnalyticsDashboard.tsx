@@ -16,12 +16,17 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AI_PROVIDER_META } from '../lib/aiClients';
+import {
+  AI_PROVIDER_META,
+  generatePerformanceAnalysis,
+  type ServerAIHealth,
+} from '../lib/aiClients';
 import {
   computeTestAnalytics,
   createTargetedBlueprintFromWeakTopics,
 } from '../lib/analytics';
 import type {
+  AIProviderSettings,
   ExamBlueprint,
   GeneratedTest,
   TestAttempt,
@@ -33,6 +38,9 @@ import { SourceBadge } from './SourceBadge';
 interface AnalyticsDashboardProps {
   test: GeneratedTest;
   attempt: TestAttempt;
+  aiSettings: AIProviderSettings;
+  serverHealth: ServerAIHealth | null;
+  onSaveAttempt: (attempt: TestAttempt) => void;
   onRetakeTest: (test: GeneratedTest) => void;
   onCreateRemediationDrill: (bp: ExamBlueprint) => void;
 }
@@ -85,6 +93,9 @@ const BUCKET_META: Record<
 export function AnalyticsDashboard({
   test,
   attempt,
+  aiSettings,
+  serverHealth,
+  onSaveAttempt,
   onRetakeTest,
   onCreateRemediationDrill,
 }: AnalyticsDashboardProps) {
@@ -96,6 +107,37 @@ export function AnalyticsDashboard({
   const [reviewFilter, setReviewFilter] = useState<ReviewFilter>('all');
   const [sectionFilter, setSectionFilter] = useState<string>('all');
   const [openPassages, setOpenPassages] = useState<Record<string, boolean>>({});
+  const [analyzing, setAnalyzing] = useState(false);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  // Cached analysis lives on the attempt (persisted), so we don't re-call the AI.
+  const aiAnalysis = attempt.aiAnalysis;
+
+  const handleGenerateAnalysis = async () => {
+    setAnalyzing(true);
+    setAnalysisError(null);
+    try {
+      const result = await generatePerformanceAnalysis(
+        analytics,
+        aiSettings,
+        serverHealth,
+      );
+      onSaveAttempt({
+        ...attempt,
+        aiAnalysis: {
+          text: result.text,
+          provider: result.provider,
+          model: result.model,
+          generatedAt: new Date().toISOString(),
+        },
+      });
+    } catch (err) {
+      setAnalysisError(
+        err instanceof Error ? err.message : 'Could not generate analysis.',
+      );
+    } finally {
+      setAnalyzing(false);
+    }
+  };
 
   const filteredQuestions = useMemo(() => {
     return analytics.evaluatedQuestions.filter((eq) => {
@@ -417,6 +459,50 @@ export function AnalyticsDashboard({
             );
           })}
         </div>
+      </div>
+
+      {/* AI Performance Analysis (generated once, cached on the attempt) */}
+      <div className="rounded-2xl border border-indigo-200 bg-indigo-50/40 p-5 shadow-xs">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+            <Sparkles className="h-4 w-4 text-indigo-600" />
+            AI Performance Analysis
+          </h2>
+          {aiAnalysis && (
+            <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500">
+              {AI_PROVIDER_META[aiAnalysis.provider]?.label ?? aiAnalysis.provider}
+              <span className="font-mono text-slate-400">
+                · {aiAnalysis.model}
+              </span>
+            </span>
+          )}
+        </div>
+
+        {aiAnalysis ? (
+          <div className="rounded-xl border border-indigo-100 bg-white p-4 text-sm text-slate-800">
+            <MathMarkdown content={aiAnalysis.text} />
+          </div>
+        ) : (
+          <div className="rounded-xl border border-indigo-100 bg-white p-4">
+            <p className="mb-3 text-xs text-slate-500">
+              Get an AI coach's take on your performance — strengths, weak
+              areas, time management, and an action plan. Generated once and
+              saved, so it's instant next time.
+            </p>
+            <button
+              type="button"
+              onClick={handleGenerateAnalysis}
+              disabled={analyzing}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              <Sparkles className={`h-3.5 w-3.5 ${analyzing ? 'animate-pulse' : ''}`} />
+              {analyzing ? 'Analysing…' : 'Generate AI Analysis'}
+            </button>
+            {analysisError && (
+              <div className="mt-2 text-xs text-rose-600">{analysisError}</div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Question Source by API */}

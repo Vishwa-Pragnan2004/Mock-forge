@@ -380,6 +380,9 @@ function GenerateTestRoute({
 interface AnalyticsRouteProps {
   tests: GeneratedTest[];
   attempts: TestAttempt[];
+  aiSettings: AIProviderSettings;
+  serverHealth: ServerAIHealth | null;
+  onSaveAttempt: (attempt: TestAttempt) => void;
   onRetakeTest: (test: GeneratedTest) => void;
   onCreateRemediationDrill: (bp: ExamBlueprint) => void;
 }
@@ -387,6 +390,9 @@ interface AnalyticsRouteProps {
 function AnalyticsRoute({
   tests,
   attempts,
+  aiSettings,
+  serverHealth,
+  onSaveAttempt,
   onRetakeTest,
   onCreateRemediationDrill,
 }: AnalyticsRouteProps) {
@@ -415,6 +421,9 @@ function AnalyticsRoute({
     <AnalyticsDashboard
       test={test}
       attempt={attempt}
+      aiSettings={aiSettings}
+      serverHealth={serverHealth}
+      onSaveAttempt={onSaveAttempt}
       onRetakeTest={onRetakeTest}
       onCreateRemediationDrill={onCreateRemediationDrill}
     />
@@ -740,6 +749,9 @@ export function App() {
                   <AnalyticsRoute
                     tests={tests}
                     attempts={attempts}
+                    aiSettings={aiSettings}
+                    serverHealth={serverHealth}
+                    onSaveAttempt={handleSaveAttemptProgress}
                     onRetakeTest={(t) => handleStartTest(t, true)}
                     onCreateRemediationDrill={handleCreateRemediationDrill}
                   />
