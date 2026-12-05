@@ -44,7 +44,41 @@ function normalizeMathContent(input: string): string {
     out = out.replace(/\\\\([a-zA-Z])/g, '\\$1');
   }
 
+  // 3. Wrap BARE LaTeX commands in $...$ when the model forgot math delimiters
+  //    (e.g. a lone "\frac{1}{2}" or "value is \theta"). Only outside existing
+  //    $...$ / $$...$$ spans, so already-correct math is left intact.
+  out = wrapBareLatex(out);
+
   return out;
+}
+
+const BARE_LATEX_CMD =
+  /\\(frac|dfrac|tfrac|sqrt|binom|vec|hat|bar|dot|ddot|tilde|overline|underline|text|mathrm|mathbf|mathit|mathcal|mathbb|left|right|cdot|times|div|pm|mp|leq|geq|neq|approx|equiv|infty|partial|nabla|alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|upsilon|phi|varphi|chi|psi|omega|Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Upsilon|Phi|Psi|Omega|sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|log|ln|exp|lim|sum|prod|int|oint|forall|exists|in|notin|subset|supset|cup|cap|emptyset|cdots|ldots|dots|angle|degree|circ|ast|star|oplus|otimes|perp|parallel)\b(?![a-zA-Z])/;
+
+// A balanced-ish `{...}` group (single level of nesting).
+const BRACE_GROUP = /\{[^{}]*\}/;
+
+/**
+ * Wraps bare (undelimited) LaTeX commands in inline `$...$`. Each match
+ * includes the command plus any immediately-following `{...}` argument groups
+ * (e.g. `\frac{1}{2}`), so the whole expression is wrapped as one unit.
+ * Processes text segments only — existing `$...$` / `$$...$$` spans are kept.
+ */
+function wrapBareLatex(input: string): string {
+  const parts = input.split(/(\$\$[\s\S]*?\$\$|\$[^$\n]*?\$)/g);
+  return parts
+    .map((part, idx) => {
+      if (idx % 2 === 1) return part; // captured math span — leave as-is
+      if (!BARE_LATEX_CMD.test(part)) return part;
+      BARE_LATEX_CMD.lastIndex = 0;
+      // Match a command + following brace groups.
+      const re = new RegExp(
+        `${BARE_LATEX_CMD.source}(?:${BRACE_GROUP.source})*`,
+        'g',
+      );
+      return part.replace(re, (m) => `$${m}$`);
+    })
+    .join('');
 }
 
 export function MathMarkdown({ content, className = '' }: MathMarkdownProps) {
