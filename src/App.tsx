@@ -7,7 +7,7 @@ import {
   Layers,
   Settings,
 } from 'lucide-react';
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Link,
   Navigate,
@@ -31,6 +31,7 @@ import {
   type ServerAIHealth,
 } from './lib/aiClients';
 import {
+  createBlankBlueprint,
   createInitialAttempt,
   loadAISettings,
   loadAttempts,
@@ -308,6 +309,18 @@ function CustomTestRoute({
   onDeleteBlueprint,
 }: CustomTestRouteProps) {
   const { blueprintId } = useParams<{ blueprintId?: string }>();
+  const createdRef = useRef(false);
+
+  // Always open a BRAND-NEW blank slate when "Custom Test" is clicked with no
+  // specific blueprint in the URL. Created once per mount (StrictMode-safe).
+  useEffect(() => {
+    if (!blueprintId && !createdRef.current) {
+      createdRef.current = true;
+      onCreateBlueprint(createBlankBlueprint());
+    }
+  }, [blueprintId, onCreateBlueprint]);
+
+  if (!blueprintId) return null;
 
   if (blueprintId && !blueprints.some((b) => b.id === blueprintId)) {
     return (
