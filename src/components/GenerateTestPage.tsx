@@ -10,6 +10,7 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  Terminal,
 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -19,6 +20,7 @@ import {
   generateTestWithAI,
   type GenerationActivity,
   type GenerationProgress,
+  type PromptLogEntry,
   type ServerAIHealth,
 } from '../lib/aiClients';
 import {
@@ -66,6 +68,8 @@ export function GenerateTestPage({
   const [refreshingHealth, setRefreshingHealth] = useState(false);
   const [progress, setProgress] = useState<GenerationProgress | null>(null);
   const [activity, setActivity] = useState<GenerationActivity>([]);
+  const [promptLog, setPromptLog] = useState<PromptLogEntry[]>([]);
+  const [showPrompt, setShowPrompt] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   // Which providers to use for QUESTION GENERATION. Empty = all configured.
@@ -138,6 +142,7 @@ export function GenerateTestPage({
     setWarnings([]);
     setProgress(null);
     setActivity([]);
+    setPromptLog([]);
 
     try {
       const effectiveSettings: AIProviderSettings = {
@@ -153,6 +158,8 @@ export function GenerateTestPage({
           signal: controller.signal,
           onProgress: (p) => setProgress(p),
           onActivity: (a) => setActivity(a),
+          onPrompt: (provider, model, prompt) =>
+            setPromptLog((prev) => [...prev, { provider, model, prompt }]),
           allowedProviders:
             selectedProviders.length > 0 ? selectedProviders : undefined,
         },
@@ -407,6 +414,47 @@ export function GenerateTestPage({
                 progress?.totalTarget ?? totalQuestions
               }
             />
+          )}
+
+          {/* Prompt inspector — exact prompt sent to each provider */}
+          {promptLog.length > 0 && (
+            <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+              <button
+                type="button"
+                onClick={() => setShowPrompt((s) => !s)}
+                className="flex w-full items-center justify-between gap-2 text-left"
+              >
+                <span className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                  <Terminal className="h-4 w-4 text-slate-600" />
+                  Prompts sent to AI ({promptLog.length})
+                </span>
+                <span className="text-[11px] font-semibold text-blue-600">
+                  {showPrompt ? 'Hide' : 'Show'}
+                </span>
+              </button>
+              {showPrompt && (
+                <div className="mt-3 space-y-3">
+                  {promptLog.map((p, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-lg border border-slate-200 bg-slate-50/60 p-3"
+                    >
+                      <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[11px]">
+                        <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-700">
+                          {AI_PROVIDER_META[p.provider]?.label ?? p.provider}
+                        </span>
+                        <span className="truncate font-mono text-slate-400">
+                          {p.model}
+                        </span>
+                      </div>
+                      <pre className="max-h-64 overflow-auto rounded-md bg-slate-900 p-3 font-mono text-[10px] leading-relaxed whitespace-pre-wrap text-slate-100">
+                        {p.prompt}
+                      </pre>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
 
           {/* Provider selection (question generation only) */}

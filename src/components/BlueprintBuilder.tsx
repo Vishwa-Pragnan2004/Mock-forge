@@ -246,6 +246,25 @@ export function BlueprintBuilder({
               </div>
             </div>
 
+            {/* Which exam are you preparing for? (added to AI prompts) */}
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-600">
+                Which exam are you preparing for?
+                <span className="ml-1 font-normal text-slate-400">
+                  (helps the AI match the real exam's difficulty &amp; style)
+                </span>
+              </label>
+              <input
+                type="text"
+                value={active.examGoal ?? ''}
+                onChange={(e) =>
+                  updateActive((p) => ({ ...p, examGoal: e.target.value }))
+                }
+                placeholder="e.g. JEE Main 2026, NEET UG, SSC CGL Tier-1, GATE CSE, CAT"
+                className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm font-medium text-slate-800 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+              />
+            </div>
+
             {/* Timing & Exam Rules Row */}
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1">

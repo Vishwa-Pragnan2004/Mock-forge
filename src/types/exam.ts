@@ -51,6 +51,8 @@ export interface ExamBlueprint {
   name: string;
   description?: string;
   category: string;
+  /** Which exam the aspirant is preparing for (added to prompts for context). */
+  examGoal?: string;
   timingMode: TimingMode;
   totalTimeMinutes: number;
   enableCalculator: boolean;

@@ -134,8 +134,12 @@ export function buildSectionPrompt(
     ? `\nYOUR ASSIGNED FOCUS (cover ONLY this sub-area; other providers handle the rest, so do NOT stray outside it):\n${batchInfo.focusNote.trim()}`
     : '';
 
+  const examGoalLine = blueprint.examGoal?.trim()
+    ? `\nEXAM BEING PREPARED FOR: ${blueprint.examGoal.trim()}\nTailor the difficulty, style, and syllabus emphasis to match this exam's real pattern.`
+    : '';
+
   return `You are an expert competitive exam paper setter for "${blueprint.name}".
-Generate ORIGINAL, exam-accurate questions for the section "${section.name}".${batchHeader}
+Generate ORIGINAL, exam-accurate questions for the section "${section.name}".${batchHeader}${examGoalLine}
 
 SECTION REQUIREMENTS:
 - Total Questions to Output: ${totalQuestions}
@@ -194,8 +198,12 @@ export function buildSyllabusSplitPrompt(
   sectionName: string,
   syllabus: string,
   parts: number,
+  examGoal?: string,
 ): string {
-  return `You are an expert exam syllabus planner for "${blueprintName}".
+  const examGoalLine = examGoal?.trim()
+    ? `\nEXAM BEING PREPARED FOR: ${examGoal.trim()}\nWeight the sub-areas to reflect this exam's real emphasis.`
+    : '';
+  return `You are an expert exam syllabus planner for "${blueprintName}".${examGoalLine}
 Divide the following syllabus for the section "${sectionName}" into exactly ${parts} DISTINCT, non-overlapping sub-areas of roughly equal weight. Each sub-area will be assigned to a different question-setter, so the parts must NOT overlap and together MUST cover the whole syllabus.
 
 SYLLABUS:

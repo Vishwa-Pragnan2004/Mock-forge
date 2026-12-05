@@ -248,6 +248,7 @@ interface FailoverGenOptions {
   serverHealth?: ServerAIHealth | null;
   signal?: AbortSignal;
   onActivity?: (activity: GenerationActivity) => void;
+  onPrompt?: (provider: AIProviderId, model: string, prompt: string) => void;
 }
 
 /**
@@ -283,6 +284,7 @@ async function generateWithFailover<T>(
   const tasks = candidates.map(async (candidate) => {
     if (opts.signal?.aborted) throw new Error('Generation cancelled.');
     try {
+      opts.onPrompt?.(candidate.id, candidate.model, prompt);
       const reply = await callServerAIRaw(
         prompt,
         candidate.override,
@@ -385,7 +387,9 @@ async function planSyllabusParts(
       section.name,
       section.syllabus,
       parts,
+      blueprint.examGoal,
     );
+    opts.onPrompt?.(candidates[0].id, candidates[0].model, prompt);
     const reply = await callServerAIRaw(
       prompt,
       candidates[0].override,
@@ -451,6 +455,7 @@ async function generateForProvider(
       focusNote: part,
     });
     try {
+      opts.onPrompt?.(candidate.id, candidate.model, prompt);
       const reply = await callServerAIRaw(
         prompt,
         candidate.override,
@@ -840,6 +845,13 @@ export interface ProviderActivityEntry {
  */
 export type GenerationActivity = ProviderActivityEntry[];
 
+/** A record of the exact prompt sent to a provider during generation. */
+export interface PromptLogEntry {
+  provider: AIProviderId;
+  model: string;
+  prompt: string;
+}
+
 export async function topUpTestQuestions(
   test: GeneratedTest,
   blueprint: ExamBlueprint,
@@ -971,6 +983,8 @@ export async function generateTestWithAI(
     onProgress?: (progress: GenerationProgress) => void;
     onPartialSection?: (sectionsSoFar: TestSectionData[]) => void;
     onActivity?: (activity: GenerationActivity) => void;
+    /** Fired with the exact prompt sent to each provider (for the UI inspector). */
+    onPrompt?: (provider: AIProviderId, model: string, prompt: string) => void;
     /**
      * Restricts QUESTION GENERATION to these providers. When omitted/empty,
      * all configured providers are used. The syllabus split still divides the
@@ -1008,6 +1022,7 @@ export async function generateTestWithAI(
     serverHealth: options?.serverHealth,
     signal: options?.signal,
     onActivity: options?.onActivity,
+    onPrompt: options?.onPrompt,
   };
 
   for (let i = 0; i < blueprint.sections.length; i++) {
