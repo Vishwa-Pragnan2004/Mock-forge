@@ -1,5 +1,4 @@
 import { DEMO_TESTS } from '../data/demoTests';
-import { EXAM_PRESETS, clonePresetToBlueprint } from '../data/presets';
 import type {
   AIProviderSettings,
   ExamBlueprint,
@@ -94,12 +93,41 @@ function safeWrite<T>(key: string, value: T): void {
 export function loadBlueprints(): ExamBlueprint[] {
   const stored = safeRead<ExamBlueprint[] | null>(KEYS.blueprints, null);
   if (stored && stored.length > 0) return stored;
-  const seeded = [
-    clonePresetToBlueprint(EXAM_PRESETS[0]),
-    clonePresetToBlueprint(EXAM_PRESETS[1]),
-  ];
-  safeWrite(KEYS.blueprints, seeded);
-  return seeded;
+  // Custom test builder starts as a brand-new blank slate (no preset exams).
+  const blank = createBlankBlueprint();
+  safeWrite(KEYS.blueprints, [blank]);
+  return [blank];
+}
+
+/** A fresh, empty blueprint for the custom test builder. */
+export function createBlankBlueprint(): ExamBlueprint {
+  const now = new Date().toISOString();
+  return {
+    id: `bp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    name: '',
+    category: '',
+    examGoal: '',
+    timingMode: 'overall',
+    totalTimeMinutes: 60,
+    enableCalculator: true,
+    hideTopicTagsDuringTest: false,
+    strictMode: false,
+    sections: [
+      {
+        id: `sec-${Date.now().toString(36)}`,
+        name: 'Section 1',
+        timeLimitMinutes: 30,
+        syllabus: '',
+        difficultyMix: { easy: 30, medium: 50, hard: 20 },
+        passageSetCount: 0,
+        questionMix: [
+          { type: 'single_mcq', count: 10, positiveMarks: 4, negativeMarks: 1 },
+        ],
+      },
+    ],
+    createdAt: now,
+    updatedAt: now,
+  };
 }
 
 export function saveBlueprints(blueprints: ExamBlueprint[]): void {
