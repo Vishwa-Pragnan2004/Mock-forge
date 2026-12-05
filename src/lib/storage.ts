@@ -1,4 +1,5 @@
 import { DEMO_TESTS } from '../data/demoTests';
+import { EXAM_PRESETS } from '../data/presets';
 import type {
   AIProviderSettings,
   ExamBlueprint,
@@ -92,7 +93,26 @@ function safeWrite<T>(key: string, value: T): void {
 
 export function loadBlueprints(): ExamBlueprint[] {
   const stored = safeRead<ExamBlueprint[] | null>(KEYS.blueprints, null);
-  if (stored && stored.length > 0) return stored;
+  if (stored && stored.length > 0) {
+    // Migration: drop the legacy auto-seeded preset exams (JEE/NEET/etc.) that
+    // older versions created, so the custom builder is a clean slate. Blueprints
+    // the user actually customised (renamed / edited) are kept.
+    const presetNames = new Set(EXAM_PRESETS.map((p) => p.name));
+    const cleaned = stored.filter((bp) => {
+      if (!presetNames.has(bp.name)) return true;
+      // Keep if the user added their own content beyond the preset defaults.
+      return Boolean(bp.examGoal?.trim());
+    });
+    if (cleaned.length === 0) {
+      const blank = createBlankBlueprint();
+      safeWrite(KEYS.blueprints, [blank]);
+      return [blank];
+    }
+    if (cleaned.length !== stored.length) {
+      safeWrite(KEYS.blueprints, cleaned);
+    }
+    return cleaned;
+  }
   // Custom test builder starts as a brand-new blank slate (no preset exams).
   const blank = createBlankBlueprint();
   safeWrite(KEYS.blueprints, [blank]);
