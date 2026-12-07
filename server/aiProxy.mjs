@@ -115,6 +115,10 @@ export function resolveServerProvider(env, override) {
       if (configured.includes(p)) {
         return buildEnvProviderConfig(env, p, configured);
       }
+      throw new Error(
+        `${PROVIDER_LABELS[p] || p} is not configured in server .env. ` +
+          `Set ${p.toUpperCase()}_API_KEY (or provide a key in AI Settings).`,
+      );
     }
     if (!needsKey || (override.apiKey && override.apiKey.trim())) {
       return {
@@ -240,12 +244,14 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
   // per-request timeout so cancelling generation also stops the upstream call.
   // 40s gives free-tier providers (OpenRouter, NVIDIA, Gemini) enough time to
   // respond; Groq is much faster. Local Node server has no 60s limit.
-  const timeoutSignal = AbortSignal.timeout(40000);
-  const fetchSignal = signal
-    ? AbortSignal.any([timeoutSignal, signal])
-    : timeoutSignal;
+  // Created per-attempt so each retry gets a fresh timeout window.
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const timeoutSignal = AbortSignal.timeout(40000);
+    const fetchSignal = signal
+      ? AbortSignal.any([timeoutSignal, signal])
+      : timeoutSignal;
+
     try {
       if (config.provider === 'gemini') {
         const base = config.baseUrl.replace(/\/+$/, '');

@@ -717,7 +717,7 @@ async function callServerAIRaw(
   });
 
   const rawText = await res.text().catch(() => '');
-  let data: ProxyCompletionResponse = {};
+  let data: ProxyCompletionResponse = { ok: false };
   try {
     data = JSON.parse(rawText) as ProxyCompletionResponse;
   } catch {
@@ -768,7 +768,7 @@ export async function testAIConnection(
     }),
   });
   const rawText = await res.text().catch(() => '');
-  let data: ProxyCompletionResponse = {};
+  let data: ProxyCompletionResponse = { ok: false };
   try {
     data = JSON.parse(rawText) as ProxyCompletionResponse;
   } catch {
