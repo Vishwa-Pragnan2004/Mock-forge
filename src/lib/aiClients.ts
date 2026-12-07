@@ -117,8 +117,10 @@ export interface ServerAIHealth {
 }
 
 export async function fetchServerAIHealth(): Promise<ServerAIHealth> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 10000);
   try {
-    const res = await fetch('/api/health');
+    const res = await fetch('/api/health', { signal: controller.signal });
     if (!res.ok) throw new Error('Health check failed');
     return (await res.json()) as ServerAIHealth;
   } catch {
@@ -130,6 +132,8 @@ export async function fetchServerAIHealth(): Promise<ServerAIHealth> {
       model: 'gemini-3.5-flash',
       configuredProviders: [],
     };
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
@@ -687,7 +691,13 @@ async function callServerAIRaw(
     }),
   });
 
-  const data = (await res.json().catch(() => ({}))) as ProxyCompletionResponse;
+  const rawText = await res.text().catch(() => '');
+  let data: ProxyCompletionResponse = {};
+  try {
+    data = JSON.parse(rawText) as ProxyCompletionResponse;
+  } catch {
+    data.error = rawText || `AI generation failed (${res.status})`;
+  }
   if (!res.ok || !data.ok || !data.text) {
     throw new Error(data.error || `AI generation failed (${res.status})`);
   }
@@ -731,7 +741,13 @@ export async function testAIConnection(
       },
     }),
   });
-  const data = (await res.json().catch(() => ({}))) as ProxyCompletionResponse;
+  const rawText = await res.text().catch(() => '');
+  let data: ProxyCompletionResponse = {};
+  try {
+    data = JSON.parse(rawText) as ProxyCompletionResponse;
+  } catch {
+    data.error = rawText || `Connection failed (${res.status})`;
+  }
   if (!res.ok || !data.ok) {
     throw new Error(data.error || `Connection failed (${res.status})`);
   }
@@ -787,7 +803,7 @@ ${JSON.stringify(itemsForCheck)}`;
         signal,
       );
       const parsed = JSON.parse(
-        reply.text.replace(/```(?:json)?|```/g, '').trim(),
+        reply.text.trim().replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, ''),
       ) as {
         answers?: Array<{
           index: number;

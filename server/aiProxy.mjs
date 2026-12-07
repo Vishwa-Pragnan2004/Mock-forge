@@ -14,7 +14,7 @@ const DEFAULT_MODELS = {
   gemini: 'gemini-3.5-flash',
   groq: 'openai/gpt-oss-120b',
   openrouter: 'baidu/ernie-5.5-flash-preview:free',
-  nvidia: 'minimaxai/minimax-m3.1-flash',
+  nvidia: 'nvidia/nemotron-3.5-lightning-30b-a3b',
   ollama: 'qwen2.5:7b',
   custom: '',
 };
@@ -224,7 +224,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function callUpstreamAI(config, prompt, expectJson) {
+async function callUpstreamAI(config, prompt, expectJson, signal) {
   if (!config.ready) {
     throw new Error(
       'AI engine is not configured yet. Add GEMINI_API_KEY or GROQ_API_KEY in .env (or configure a key in AI Settings).',
@@ -234,6 +234,13 @@ async function callUpstreamAI(config, prompt, expectJson) {
 
   const maxAttempts = 3;
   let lastErr = null;
+
+  // Combine the caller's abort signal (from the client fetch) with the
+  // per-request timeout so cancelling generation also stops the upstream call.
+  const timeoutSignal = AbortSignal.timeout(90000);
+  const fetchSignal = signal
+    ? AbortSignal.any([timeoutSignal, signal])
+    : timeoutSignal;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
@@ -249,7 +256,7 @@ async function callUpstreamAI(config, prompt, expectJson) {
           const url = `${base}/models/${encodeURIComponent(model)}:generateContent`;
           const res = await fetch(url, {
             method: 'POST',
-            signal: AbortSignal.timeout(45000),
+            signal: fetchSignal,
             headers: {
               'Content-Type': 'application/json',
               'x-goog-api-key': config.apiKey,
@@ -277,7 +284,7 @@ async function callUpstreamAI(config, prompt, expectJson) {
             lastModelErr = new Error(
               data?.error?.message || `Gemini API error (${res.status})`,
             );
-            continue;
+            throw lastModelErr;
           }
           const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
           if (!text) {
@@ -330,7 +337,7 @@ async function callUpstreamAI(config, prompt, expectJson) {
             { role: 'user', content: prompt },
           ],
         };
-        if (expectJson && (config.provider === 'groq' || config.provider === 'ollama')) {
+        if (expectJson && (config.provider === 'groq' || config.provider === 'ollama' || config.provider === 'openrouter' || config.provider === 'nvidia')) {
           body.response_format = { type: 'json_object' };
         }
         // Bound output so responses finish cleanly instead of being truncated
@@ -341,7 +348,7 @@ async function callUpstreamAI(config, prompt, expectJson) {
 
         const res = await fetch(url, {
           method: 'POST',
-          signal: AbortSignal.timeout(45000),
+          signal: fetchSignal,
           headers,
           body: JSON.stringify(body),
         });
@@ -367,9 +374,7 @@ async function callUpstreamAI(config, prompt, expectJson) {
               `${msg}. Verify that you pasted a valid OpenRouter key (starts with sk-or-) and not a Groq/Gemini key.`,
             );
           }
-          lastModelErr = new Error(msg);
-          if (fallbackModels.length > 0) continue;
-          throw lastModelErr;
+          throw new Error(msg);
         }
         const text = data?.choices?.[0]?.message?.content;
         if (!text) {
@@ -394,9 +399,9 @@ async function callUpstreamAI(config, prompt, expectJson) {
   throw lastErr || new Error('AI request failed');
 }
 
-async function callWithEnvFallback(env, resolved, prompt, expectJson) {
+async function callWithEnvFallback(env, resolved, prompt, expectJson, signal) {
   try {
-    const { text, model } = await callUpstreamAI(resolved, prompt, expectJson);
+    const { text, model } = await callUpstreamAI(resolved, prompt, expectJson, signal);
     return { text, resolved: { ...resolved, model } };
   } catch (primaryErr) {
     const isAutoEnv =
@@ -411,7 +416,7 @@ async function callWithEnvFallback(env, resolved, prompt, expectJson) {
       if (alt === resolved.provider) continue;
       const altConfig = buildEnvProviderConfig(env, alt, resolved.configuredProviders);
       try {
-        const { text, model } = await callUpstreamAI(altConfig, prompt, expectJson);
+        const { text, model } = await callUpstreamAI(altConfig, prompt, expectJson, signal);
         return { text, resolved: { ...altConfig, model } };
       } catch {
         // Try next configured fallback provider
@@ -512,6 +517,7 @@ export function createAIMiddleware(rootDir = process.cwd()) {
           resolved,
           prompt,
           body.expectJson !== false,
+          req.signal ?? undefined,
         );
         return sendJson(res, 200, {
           ok: true,

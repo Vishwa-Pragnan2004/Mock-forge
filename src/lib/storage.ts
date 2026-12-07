@@ -35,7 +35,7 @@ export const DEFAULT_AI_SETTINGS: AIProviderSettings = {
     },
     nvidia: {
       apiKey: '',
-      model: 'minimaxai/minimax-m3.1-flash',
+      model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
       baseUrl: 'https://integrate.api.nvidia.com/v1',
     },
     ollama: {
