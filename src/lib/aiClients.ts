@@ -187,11 +187,38 @@ function buildProviderCandidates(
   // 1. Active provider
   const primary = buildClientOverride(settings, serverHealth);
   const primaryId = primary?.provider ?? settings.activeProvider;
-  push(
-    primary,
-    primaryId,
-    primary?.model ?? settings.providers[primaryId]?.model ?? '',
-  );
+  if (primary) {
+    push(
+      primary,
+      primaryId,
+      primary?.model ?? settings.providers[primaryId]?.model ?? '',
+    );
+  } else if (
+    serverHealth?.ready &&
+    serverHealth.configuredProviders?.includes(primaryId)
+  ) {
+    // Server .env is configured for the active provider; request it explicitly
+    // via useEnvKey so the server uses that provider (not configured[0]).
+    const model =
+      settings.providers[primaryId]?.model?.trim() ||
+      AI_PROVIDER_META[primaryId]?.suggestedModels[0] ||
+      '';
+    if (model) {
+      push(
+        {
+          provider: primaryId,
+          apiKey: '',
+          model,
+          baseUrl: '',
+          useEnvKey: true,
+        },
+        primaryId,
+        model,
+      );
+    }
+  } else {
+    push(null, primaryId, settings.providers[primaryId]?.model ?? '');
+  }
 
   // 2. Other env-configured providers on the server
   const envProviders = serverHealth?.configuredProviders ?? [];
@@ -738,6 +765,7 @@ export async function testAIConnection(
         apiKey: activeCfg.apiKey.trim(),
         model: activeCfg.model.trim(),
         baseUrl: activeCfg.baseUrl.trim(),
+        useEnvKey: !activeCfg.apiKey.trim(),
       },
     }),
   });
