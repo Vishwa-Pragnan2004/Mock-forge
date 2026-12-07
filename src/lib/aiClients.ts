@@ -71,8 +71,8 @@ export const AI_PROVIDER_META: Record<AIProviderId, ProviderMetadata> = {
     needsKey: true,
     keyUrl: 'https://openrouter.ai/keys',
     suggestedModels: [
-      'baidu/ernie-5.5-flash-preview:free',
-      'nvidia/nemotron-3.5-lightning:free',
+      'meta-llama/llama-3.1-8b-instruct:free',
+      'qwen/qwen3-8b:free',
     ],
   },
   nvidia: {

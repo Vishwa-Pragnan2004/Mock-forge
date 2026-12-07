@@ -13,7 +13,7 @@ const PROVIDER_LABELS = {
 const DEFAULT_MODELS = {
   gemini: 'gemini-3.5-flash',
   groq: 'openai/gpt-oss-120b',
-  openrouter: 'baidu/ernie-5.5-flash-preview:free',
+  openrouter: 'meta-llama/llama-3.1-8b-instruct:free',
   nvidia: 'nvidia/nemotron-3.5-lightning-30b-a3b',
   ollama: 'qwen2.5:7b',
   custom: '',
@@ -34,8 +34,8 @@ const DEFAULT_URLS = {
 // NOTE: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free and
 // nvidia/nemotron-3-ultra-550b-a55b:free are retired — do not list here.
 const OPENROUTER_MODEL_FALLBACKS = [
-  'nvidia/nemotron-3.5-lightning:free',
-  'baidu/ernie-5.5-flash-preview:free',
+  'qwen/qwen3-8b:free',
+  'google/gemma-2-9b-it:free',
 ];
 
 // Gemini models tried in order when the primary model is empty or rate-limited
