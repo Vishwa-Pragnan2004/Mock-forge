@@ -113,7 +113,7 @@ export function resolveServerProvider(env, override) {
     if (override.useEnvKey) {
       const configured = detectConfiguredProviders(env);
       if (configured.includes(p)) {
-        return buildEnvProviderConfig(env, p, configured);
+        return buildEnvProviderConfig(env, p, configured, override.model);
       }
       throw new Error(
         `${PROVIDER_LABELS[p] || p} is not configured in server .env. ` +
@@ -159,7 +159,7 @@ export function resolveServerProvider(env, override) {
   return buildEnvProviderConfig(env, chosen, configured);
 }
 
-function buildEnvProviderConfig(env, provider, configured) {
+function buildEnvProviderConfig(env, provider, configured, overrideModel) {
   const keyMap = {
     gemini: env.GEMINI_API_KEY || '',
     groq: env.GROQ_API_KEY || '',
@@ -191,7 +191,7 @@ function buildEnvProviderConfig(env, provider, configured) {
     provider,
     providerLabel: PROVIDER_LABELS[provider] || provider,
     apiKey: keyMap[provider].trim(),
-    model: modelMap[provider].trim(),
+    model: overrideModel ? overrideModel.trim() : modelMap[provider].trim(),
     baseUrl: urlMap[provider].trim(),
     configuredProviders: configured,
   };
@@ -416,11 +416,13 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
   throw lastErr || new Error('AI request failed');
 }
 
-async function callWithEnvFallback(env, resolved, prompt, expectJson, signal) {
+async function callWithEnvFallback(env, resolved, prompt, expectJson, signal, allowFallback = true) {
   try {
     const { text, model } = await callUpstreamAI(resolved, prompt, expectJson, signal);
     return { text, resolved: { ...resolved, model } };
   } catch (primaryErr) {
+    if (!allowFallback) throw primaryErr;
+
     const isAutoEnv =
       resolved.source === 'env' &&
       (env.AI_PROVIDER || 'auto').toLowerCase().trim() === 'auto' &&
@@ -535,6 +537,7 @@ export function createAIMiddleware(rootDir = process.cwd()) {
           prompt,
           body.expectJson !== false,
           req.signal ?? undefined,
+          !hasOverride,
         );
         return sendJson(res, 200, {
           ok: true,

@@ -13,12 +13,15 @@ import {
   buildPerformanceAnalysisPrompt,
   buildSectionPrompt,
   buildSyllabusSplitPrompt,
+  extractBalancedJson,
   getBlueprintTotalQuestions,
   getSectionTotalQuestions,
   parseAIQuestionsResponse,
   parseSyllabusSplit,
   planSectionBatches,
+  repairLlmJson,
   splitSyllabusFallback,
+  stripMarkdownFences,
 } from './promptAndParser';
 
 export interface ProviderMetadata {
@@ -145,8 +148,10 @@ function buildClientOverride(
     (!meta.needsKey && Boolean(activeCfg.baseUrl.trim()) && Boolean(activeCfg.model.trim())) ||
     Boolean(activeCfg.apiKey.trim());
 
-  // When server .env is configured, prefer server .env unless the user specifically entered an API key in Settings
-  if (serverHealth?.ready && !activeCfg.apiKey.trim()) {
+  // When server .env is configured, prefer server .env unless the user
+  // specifically entered an API key in Settings. Keyless providers (ollama,
+  // custom) don't need a key, so don't short-circuit them away.
+  if (serverHealth?.ready && meta.needsKey && !activeCfg.apiKey.trim()) {
     return null;
   }
   if (!clientConfigured) return null;
@@ -493,7 +498,7 @@ async function generateForProvider(
         true,
         opts.signal,
       );
-      recordActivity(opts.onActivity, candidate.id, candidate.model, {
+      recordActivity(opts.onActivity, reply.provider, reply.model, {
         status: 'success',
         produced: 0,
       });
@@ -734,22 +739,6 @@ async function callServerAIRaw(
   };
 }
 
-async function callServerAI(
-  prompt: string,
-  settings: AIProviderSettings,
-  serverHealth?: ServerAIHealth | null,
-  expectJson = true,
-  signal?: AbortSignal,
-  providerOverride?: ProviderOverride | null,
-): Promise<{ text: string; provider: AIProviderId; model: string }> {
-  const override =
-    providerOverride !== undefined
-      ? providerOverride
-      : buildClientOverride(settings, serverHealth);
-
-  return callServerAIRaw(prompt, override, expectJson, signal);
-}
-
 export async function testAIConnection(
   settings: AIProviderSettings,
 ): Promise<string> {
@@ -801,6 +790,7 @@ async function verifyQuestionKeys(
   settings: AIProviderSettings,
   serverHealth?: ServerAIHealth | null,
   signal?: AbortSignal,
+  allowedProviders?: AIProviderId[],
 ): Promise<TestQuestion[]> {
   if (questions.length === 0) return questions;
 
@@ -821,16 +811,23 @@ Questions:
 ${JSON.stringify(itemsForCheck)}`;
 
     try {
-      const reply = await callServerAI(
+      const candidates = buildProviderCandidates(settings, serverHealth);
+      const ap = allowedProviders?.filter(Boolean);
+      const filtered = ap && ap.length > 0
+        ? candidates.filter((c) => ap.includes(c.id))
+        : candidates;
+      if (filtered.length === 0) continue;
+
+      const c = filtered[0];
+      const reply = await callServerAIRaw(
         verifyPrompt,
-        settings,
-        serverHealth,
+        c.override,
         true,
         signal,
       );
-      const parsed = JSON.parse(
-        reply.text.trim().replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, ''),
-      ) as {
+      const stripped = stripMarkdownFences(reply.text.trim());
+      const extracted = extractBalancedJson(stripped);
+      const parsed = JSON.parse(repairLlmJson(extracted)) as {
         answers?: Array<{
           index: number;
           correctOptions?: string[];
@@ -1131,6 +1128,30 @@ export async function generateTestWithAI(
           `[${bpSection.name}] split generation produced ${collected.length}/${totalCount} questions.`,
         );
       }
+      if (collected.length > 0) {
+        const providerCounts = new Map<string, { model: string; count: number }>();
+        for (const q of collected) {
+          if (q.sourceProvider) {
+            const prev =
+              providerCounts.get(q.sourceProvider) ?? {
+                model: q.sourceModel ?? '',
+                count: 0,
+              };
+            prev.count += 1;
+            providerCounts.set(q.sourceProvider, prev);
+          }
+        }
+        let topProvider: AIProviderId | null = null;
+        let topCount = 0;
+        for (const [pid, info] of providerCounts) {
+          if (info.count > topCount) {
+            topProvider = pid as AIProviderId;
+            topCount = info.count;
+            usedModel = info.model;
+          }
+        }
+        if (topProvider) usedProvider = topProvider;
+      }
     }
 
     for (const batch of !useSplit ? batches : []) {
@@ -1317,6 +1338,7 @@ export async function generateTestWithAI(
         settings,
         options?.serverHealth,
         options?.signal,
+        options?.allowedProviders?.filter(Boolean),
       );
     }
 

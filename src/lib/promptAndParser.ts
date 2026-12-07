@@ -338,7 +338,7 @@ export function parseSyllabusSplit(
   return partsArr;
 }
 
-function stripMarkdownFences(raw: string): string {
+export function stripMarkdownFences(raw: string): string {
   const trimmed = raw.trim();
   const fenced = trimmed.match(/```(?:json|JSON)?\s*([\s\S]*?)```/);
   if (fenced && fenced[1]) {
@@ -347,7 +347,7 @@ function stripMarkdownFences(raw: string): string {
   return trimmed;
 }
 
-function extractBalancedJson(text: string): string {
+export function extractBalancedJson(text: string): string {
   const firstObj = text.indexOf('{');
   const firstArr = text.indexOf('[');
   let start = -1;
@@ -402,7 +402,7 @@ function extractBalancedJson(text: string): string {
  * - smart quotes outside/around tokens
  * - unescaped LaTeX backslashes inside JSON strings (e.g. \alpha, \sqrt, \frac, \vec)
  */
-function repairLlmJson(jsonText: string): string {
+export function repairLlmJson(jsonText: string): string {
   // Replace smart quotes only when not escaped
   let out = jsonText
     .replace(/\u201c|\u201d/g, '"')
