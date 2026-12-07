@@ -70,7 +70,6 @@ export const AI_PROVIDER_META: Record<AIProviderId, ProviderMetadata> = {
     suggestedModels: [
       'baidu/ernie-5.5-flash-preview:free',
       'nvidia/nemotron-3.5-lightning:free',
-      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
     ],
   },
   nvidia: {
@@ -82,7 +81,6 @@ export const AI_PROVIDER_META: Record<AIProviderId, ProviderMetadata> = {
     needsKey: true,
     keyUrl: 'https://build.nvidia.com/',
     suggestedModels: [
-      'minimaxai/minimax-m3.1-flash',
       'nvidia/nemotron-3.5-lightning-30b-a3b',
       'nvidia/nemotron-3-ultra-550b-a55b',
     ],

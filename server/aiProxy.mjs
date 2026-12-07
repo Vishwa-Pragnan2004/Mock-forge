@@ -30,11 +30,12 @@ const DEFAULT_URLS = {
 
 // Free OpenRouter models tried in order when the primary model is empty or
 // rate-limited. Same API key / shared free pool, but a different model pool.
-// Fast non-reasoning models first (fit Vercel's timeout); reasoning models last.
+// Fast non-reasoning models first (fit Vercel's timeout).
+// NOTE: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free and
+// nvidia/nemotron-3-ultra-550b-a55b:free are retired — do not list here.
 const OPENROUTER_MODEL_FALLBACKS = [
   'nvidia/nemotron-3.5-lightning:free',
-  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
-  'nvidia/nemotron-3-ultra-550b-a55b:free',
+  'baidu/ernie-5.5-flash-preview:free',
 ];
 
 // Gemini models tried in order when the primary model is empty or rate-limited
@@ -237,7 +238,8 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
 
   // Combine the caller's abort signal (from the client fetch) with the
   // per-request timeout so cancelling generation also stops the upstream call.
-  const timeoutSignal = AbortSignal.timeout(90000);
+  // Kept under Vercel's 60s function limit so two sequential attempts fit.
+  const timeoutSignal = AbortSignal.timeout(25000);
   const fetchSignal = signal
     ? AbortSignal.any([timeoutSignal, signal])
     : timeoutSignal;
@@ -337,7 +339,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
             { role: 'user', content: prompt },
           ],
         };
-        if (expectJson && (config.provider === 'groq' || config.provider === 'ollama' || config.provider === 'openrouter' || config.provider === 'nvidia')) {
+        if (expectJson && (config.provider === 'groq' || config.provider === 'ollama' || config.provider === 'nvidia')) {
           body.response_format = { type: 'json_object' };
         }
         // Bound output so responses finish cleanly instead of being truncated
@@ -374,7 +376,9 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
               `${msg}. Verify that you pasted a valid OpenRouter key (starts with sk-or-) and not a Groq/Gemini key.`,
             );
           }
-          throw new Error(msg);
+          lastModelErr = new Error(msg);
+          if (fallbackModels.length > 0) continue;
+          throw lastModelErr;
         }
         const text = data?.choices?.[0]?.message?.content;
         if (!text) {
@@ -388,7 +392,13 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
       throw new Error('AI provider returned no response.');
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error('AI request failed');
-      if (attempt < maxAttempts - 1 && /429|503|high demand|rate|timeout|fetch/i.test(lastErr.message)) {
+      // Retry transient errors (429/503, empty response, network, 400/404/410
+      // after trying all fallback models). Auth errors (401/403) won't succeed
+      // on retry with the same key.
+      if (
+        attempt < maxAttempts - 1 &&
+        !/401|403|unauthorized|forbidden/i.test(lastErr.message)
+      ) {
         await sleep(1500 * (attempt + 1));
         continue;
       }
