@@ -35,7 +35,7 @@ const DEFAULT_URLS = {
 // nvidia/nemotron-3-ultra-550b-a55b:free are retired — do not list here.
 const OPENROUTER_MODEL_FALLBACKS = [
   'qwen/qwen3-8b:free',
-  'google/gemma-2-9b-it:free',
+  'meta-llama/llama-3.2-3b-instruct:free',
 ];
 
 // Gemini models tried in order when the primary model is empty or rate-limited
