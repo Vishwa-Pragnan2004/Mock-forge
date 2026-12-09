@@ -511,6 +511,9 @@ async function generateForProvider(
       creditQuestions(opts.onActivity, reply.provider, reply.model, tagged.length);
       collected.push(...tagged);
     } catch (err) {
+      if (opts.signal?.aborted) {
+        throw new Error('Generation cancelled.');
+      }
       recordActivity(opts.onActivity, candidate.id, candidate.model, {
         status: 'failed',
         produced: 0,
@@ -781,8 +784,28 @@ export async function generatePerformanceAnalysis(
   signal?: AbortSignal,
 ): Promise<{ text: string; provider: AIProviderId; model: string }> {
   const prompt = buildPerformanceAnalysisPrompt(analytics);
-  const override = buildClientOverride(settings, serverHealth);
-  return callServerAIRaw(prompt, override, false, signal);
+  const candidates = buildProviderCandidates(settings, serverHealth);
+  if (candidates.length === 0) {
+    throw new Error(
+      'No AI provider configured. Add a key in AI Settings or .env.',
+    );
+  }
+  let lastErr: Error | null = null;
+  for (const c of candidates) {
+    try {
+      return await callServerAIRaw(prompt, c.override, false, signal);
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error('Analysis failed');
+      // Don't retry other candidates on client abort or auth errors
+      if (
+        signal?.aborted ||
+        /401|403|unauthorized|forbidden/i.test(lastErr.message)
+      ) {
+        throw lastErr;
+      }
+    }
+  }
+  throw lastErr || new Error('Analysis failed');
 }
 
 async function verifyQuestionKeys(

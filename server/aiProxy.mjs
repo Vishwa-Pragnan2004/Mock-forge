@@ -105,7 +105,11 @@ function detectConfiguredProviders(env) {
 }
 
 export function resolveServerProvider(env, override) {
-  if (override && override.provider && override.model) {
+  // When useEnvKey is true, model is optional (filled from .env defaults).
+  // Otherwise both provider and model are required.
+  const hasProvider = override && override.provider;
+  const hasModel = override && override.model && override.model.trim();
+  if (hasProvider && (override.useEnvKey || hasModel)) {
     const p = override.provider;
     const needsKey = p !== 'ollama' && p !== 'custom';
     // Explicit request to use the server-side .env key for a specific provider
@@ -399,6 +403,10 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
       throw new Error('AI provider returned no response.');
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error('AI request failed');
+      // Don't retry if the client aborted the request (signal already dead)
+      if (signal?.aborted) {
+        throw lastErr;
+      }
       // Retry transient errors (429/503, empty response, network, 400/404/410
       // after trying all fallback models). Auth errors (401/403) won't succeed
       // on retry with the same key.
