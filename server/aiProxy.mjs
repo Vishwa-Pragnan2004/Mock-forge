@@ -109,12 +109,11 @@ export function resolveServerProvider(env, override) {
   // Otherwise both provider and model are required.
   const hasProvider = override && override.provider;
   const hasModel = override && override.model && override.model.trim();
-  if (hasProvider && (override.useEnvKey || hasModel)) {
+  if (hasProvider) {
     const p = override.provider;
-    const needsKey = p !== 'ollama' && p !== 'custom';
-    // Explicit request to use the server-side .env key for a specific provider
-    // (used by client-side failover when the browser has no key of its own).
     if (override.useEnvKey) {
+      // Explicit request to use the server-side .env key for a specific provider
+      // (used by client-side failover when the browser has no key of its own).
       const configured = detectConfiguredProviders(env);
       if (configured.includes(p)) {
         return buildEnvProviderConfig(env, p, configured, override.model);
@@ -124,6 +123,13 @@ export function resolveServerProvider(env, override) {
           `Set ${p.toUpperCase()}_API_KEY (or provide a key in AI Settings).`,
       );
     }
+    if (!hasModel) {
+      throw new Error(
+        `Model ID is required for ${PROVIDER_LABELS[p] || p}. ` +
+          `Enter a model in AI Settings or switch to a server-configured provider.`,
+      );
+    }
+    const needsKey = p !== 'ollama' && p !== 'custom';
     if (!needsKey || (override.apiKey && override.apiKey.trim())) {
       return {
         ready: true,
