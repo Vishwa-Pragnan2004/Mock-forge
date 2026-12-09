@@ -71,8 +71,8 @@ export const AI_PROVIDER_META: Record<AIProviderId, ProviderMetadata> = {
     needsKey: true,
     keyUrl: 'https://openrouter.ai/keys',
     suggestedModels: [
-      'meta-llama/llama-3.1-8b-instruct:free',
-      'qwen/qwen3-8b:free',
+      'meta-llama/llama-3.2-3b-instruct',
+      'qwen/qwen3.7-plus',
     ],
   },
   nvidia: {

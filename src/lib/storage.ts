@@ -58,13 +58,13 @@ const RETIRED_MODEL_REPLACEMENTS: Record<string, string> = {
   'gemini-2.5-flash': 'gemini-3.5-flash',
   'llama-3.3-70b-versatile': 'openai/gpt-oss-120b',
   'llama-3.1-8b-instant': 'openai/gpt-oss-20b',
-  'qwen/qwen3-32b': 'qwen/qwen3-8b:free',
-  'meta-llama/llama-3.3-70b-instruct:free': 'meta-llama/llama-3.1-8b-instruct:free',
-  'google/gemma-3-27b-it:free': 'meta-llama/llama-3.1-8b-instruct:free',
-  'google/gemma-4-31b-it:free': 'meta-llama/llama-3.1-8b-instruct:free',
-  'nvidia/nemotron-3-ultra-550b-a55b:free': 'meta-llama/llama-3.1-8b-instruct:free',
-  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free': 'meta-llama/llama-3.1-8b-instruct:free',
-  'deepseek/deepseek-r1:free': 'meta-llama/llama-3.1-8b-instruct:free',
+  'qwen/qwen3-32b': 'meta-llama/llama-3.2-3b-instruct',
+  'meta-llama/llama-3.3-70b-instruct:free': 'meta-llama/llama-3.2-3b-instruct',
+  'google/gemma-3-27b-it:free': 'meta-llama/llama-3.2-3b-instruct',
+  'google/gemma-4-31b-it:free': 'meta-llama/llama-3.2-3b-instruct',
+  'nvidia/nemotron-3-ultra-550b-a55b:free': 'meta-llama/llama-3.2-3b-instruct',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free': 'meta-llama/llama-3.2-3b-instruct',
+  'deepseek/deepseek-r1:free': 'meta-llama/llama-3.2-3b-instruct',
 };
 
 function migrateModelId(model: string | undefined, fallback: string): string {
