@@ -413,12 +413,14 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
       if (signal?.aborted) {
         throw lastErr;
       }
-      // Retry transient errors (429/503, empty response, network, 400/404/410
-      // after trying all fallback models). Auth errors (401/403) won't succeed
-      // on retry with the same key.
+      // Retry only transient errors: 429/503 (rate limited), network failures,
+      // timeouts. 400/404/410 (bad request, retired model) and 401/403 (auth)
+      // won't succeed on retry with the same key/config.
       if (
         attempt < maxAttempts - 1 &&
-        !/401|403|unauthorized|forbidden/i.test(lastErr.message)
+        /429|503|high demand|rate|timeout|fetch|ECONNREFUSED|ECONNRESET/i.test(
+          lastErr.message,
+        )
       ) {
         await sleep(1500 * (attempt + 1));
         continue;
