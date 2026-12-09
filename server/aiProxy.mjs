@@ -252,12 +252,12 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
 
   // Combine the caller's abort signal (from the client fetch) with the
   // per-request timeout so cancelling generation also stops the upstream call.
-  // 40s gives free-tier providers (OpenRouter, NVIDIA, Gemini) enough time to
-  // respond; Groq is much faster. Local Node server has no 60s limit.
-  // Created per-attempt so each retry gets a fresh timeout window.
+  // 20s per attempt keeps 3 attempts (~60s total) within Vercel's 60s limit
+  // for serverless functions; local Node has no limit. Created per-attempt
+  // so each retry gets a fresh timeout window.
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const timeoutSignal = AbortSignal.timeout(40000);
+    const timeoutSignal = AbortSignal.timeout(20000);
     const fetchSignal = signal
       ? AbortSignal.any([timeoutSignal, signal])
       : timeoutSignal;
