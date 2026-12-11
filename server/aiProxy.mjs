@@ -28,11 +28,9 @@ const DEFAULT_URLS = {
   custom: '',
 };
 
-// Free OpenRouter models tried in order when the primary model is empty or
-// rate-limited. Same API key / shared free pool, but a different model pool.
-// Fast non-reasoning models first (fit Vercel's timeout).
-// NOTE: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free and
-// nvidia/nemotron-3-ultra-550b-a55b:free are retired — do not list here.
+// Paid OpenRouter models tried in order when the primary model is empty or
+// rate-limited. OpenRouter free tier has been removed — all models now
+// require paid credits. Fast non-reasoning models first (fit Vercel's timeout).
 const OPENROUTER_MODEL_FALLBACKS = [
   'qwen/qwen3.7-plus',
   'meta-llama/llama-3.1-8b-instruct',
@@ -247,13 +245,13 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
   }
   validateProviderKeyMismatch(config.provider, config.apiKey);
 
-  const maxAttempts = 3;
+  const maxAttempts = 2;
   let lastErr = null;
 
   // Combine the caller's abort signal (from the client fetch) with the
   // per-request timeout so cancelling generation also stops the upstream call.
-  // 20s per attempt keeps 3 attempts (~60s total) within Vercel's 60s limit
-  // for serverless functions; local Node has no limit. Created per-attempt
+  // 20s per attempt, 2 attempts (~41s with sleeps) fits within Vercel's
+  // 60s serverless function limit; local Node has no limit. Created per-attempt
   // so each retry gets a fresh timeout window.
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
