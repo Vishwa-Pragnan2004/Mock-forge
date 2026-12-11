@@ -4,10 +4,11 @@ import path from 'node:path';
 const PROVIDER_LABELS = {
   gemini: 'Google Gemini',
   groq: 'Groq Cloud',
-  openrouter: 'OpenRouter (:free)',
+  openrouter: 'OpenRouter',
   nvidia: 'NVIDIA NIM',
   ollama: 'Ollama (Local AI)',
   custom: 'Custom AI',
+  cloudflare: 'Cloudflare Workers AI',
 };
 
 const DEFAULT_MODELS = {
@@ -17,6 +18,7 @@ const DEFAULT_MODELS = {
   nvidia: 'nvidia/nemotron-3.5-lightning-30b-a3b',
   ollama: 'qwen2.5:7b',
   custom: '',
+  cloudflare: '@cf/meta/llama-3.1-8b-instruct',
 };
 
 const DEFAULT_URLS = {
@@ -26,6 +28,7 @@ const DEFAULT_URLS = {
   nvidia: 'https://integrate.api.nvidia.com/v1',
   ollama: 'http://localhost:11434/v1',
   custom: '',
+  cloudflare: 'https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/',
 };
 
 // Paid OpenRouter models tried in order when the primary model is empty or
@@ -98,6 +101,9 @@ function detectConfiguredProviders(env) {
   if (env.OLLAMA_ENABLED === 'true') configured.push('ollama');
   if (env.CUSTOM_AI_BASE_URL?.trim() && env.CUSTOM_AI_MODEL?.trim()) {
     configured.push('custom');
+  }
+  if (env.CLOUDFLARE_API_KEY?.trim() && env.CLOUDFLARE_ACCOUNT_ID?.trim()) {
+    configured.push('cloudflare');
   }
   return configured;
 }
@@ -175,6 +181,7 @@ function buildEnvProviderConfig(env, provider, configured, overrideModel) {
     nvidia: env.NVIDIA_API_KEY || '',
     ollama: 'ollama',
     custom: env.CUSTOM_AI_API_KEY || '',
+    cloudflare: env.CLOUDFLARE_API_KEY || '',
   };
   const modelMap = {
     gemini: env.GEMINI_MODEL || DEFAULT_MODELS.gemini,
@@ -183,6 +190,7 @@ function buildEnvProviderConfig(env, provider, configured, overrideModel) {
     nvidia: env.NVIDIA_MODEL || DEFAULT_MODELS.nvidia,
     ollama: env.OLLAMA_MODEL || DEFAULT_MODELS.ollama,
     custom: env.CUSTOM_AI_MODEL || '',
+    cloudflare: env.CLOUDFLARE_MODEL || DEFAULT_MODELS.cloudflare,
   };
   const urlMap = {
     gemini: env.GEMINI_BASE_URL || DEFAULT_URLS.gemini,
@@ -191,6 +199,12 @@ function buildEnvProviderConfig(env, provider, configured, overrideModel) {
     nvidia: env.NVIDIA_BASE_URL || DEFAULT_URLS.nvidia,
     ollama: env.OLLAMA_BASE_URL || DEFAULT_URLS.ollama,
     custom: env.CUSTOM_AI_BASE_URL || '',
+    cloudflare:
+      env.CLOUDFLARE_BASE_URL ||
+      DEFAULT_URLS.cloudflare.replace(
+        '{ACCOUNT_ID}',
+        env.CLOUDFLARE_ACCOUNT_ID || '',
+      ),
   };
 
   return {
@@ -312,6 +326,98 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
         }
         if (lastModelErr) throw lastModelErr;
         throw new Error('Gemini returned no response.');
+      }
+
+      // Cloudflare Workers AI: {baseUrl}/{model} with Bearer token auth
+      if (config.provider === 'cloudflare') {
+        const base = config.baseUrl.replace(/\/+$/, '');
+        const model = config.model.trim();
+        if (!model) {
+          throw new Error(
+            'Cloudflare Workers AI model is required. Set a model like @cf/meta/llama-3.1-8b-instruct in AI Settings.',
+          );
+        }
+        const url = `${base}/${encodeURIComponent(model)}`;
+        const headers = {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${config.apiKey}`,
+        };
+
+        const body = {
+          messages: [
+            {
+              role: 'system',
+              content: expectJson
+                ? 'You are an expert competitive exam paper setter. Return strictly valid JSON only.'
+                : 'You are a helpful academic verification assistant.',
+            },
+            { role: 'user', content: prompt },
+          ],
+        };
+        if (expectJson) {
+          body.max_tokens = 4000;
+        }
+
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          const timeoutSignal = AbortSignal.timeout(20000);
+          const cfFetchSignal = signal
+            ? AbortSignal.any([timeoutSignal, signal])
+            : timeoutSignal;
+
+          try {
+            const res = await fetch(url, {
+              method: 'POST',
+              signal: cfFetchSignal,
+              headers,
+              body: JSON.stringify(body),
+            });
+
+            const data = await res.json().catch(() => ({}));
+            if (res.status === 429 || res.status === 503) {
+              lastModelErr = new Error(
+                data?.error?.message || `Cloudflare Workers AI error (${res.status})`,
+              );
+              if (attempt < maxAttempts - 1) {
+                await sleep(1500 * (attempt + 1));
+                continue;
+              }
+              throw lastModelErr;
+            }
+            if (!res.ok) {
+              lastModelErr = new Error(
+                data?.error?.message || `Cloudflare Workers AI error (${res.status})`,
+              );
+              throw lastModelErr;
+            }
+            const text = data?.result?.response;
+            if (!text) {
+              lastModelErr = new Error('Cloudflare Workers AI returned an empty response.');
+              if (attempt < maxAttempts - 1) {
+                await sleep(1500 * (attempt + 1));
+                continue;
+              }
+              throw lastModelErr;
+            }
+            return { text, model };
+          } catch (err) {
+            lastModelErr = err instanceof Error ? err : new Error('Cloudflare Workers AI request failed');
+            if (signal?.aborted) {
+              throw lastModelErr;
+            }
+            if (
+              attempt < maxAttempts - 1 &&
+              /429|503|high demand|rate|timeout|fetch|ECONNREFUSED|ECONNRESET/i.test(
+                lastModelErr.message,
+              )
+            ) {
+              await sleep(1500 * (attempt + 1));
+              continue;
+            }
+            throw lastModelErr;
+          }
+        }
+        if (lastModelErr) throw lastModelErr;
+        throw new Error('Cloudflare Workers AI returned no response.');
       }
 
       // OpenAI-compatible path (Groq, OpenRouter, Ollama, Custom)

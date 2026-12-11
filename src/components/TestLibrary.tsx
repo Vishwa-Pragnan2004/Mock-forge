@@ -33,6 +33,7 @@ const SOURCE_LABELS: Record<GeneratedTest['source'], { label: string; style: str
   api_nvidia: { label: 'NVIDIA NIM', style: 'bg-green-100 text-green-700' },
   api_ollama: { label: 'Ollama Local', style: 'bg-teal-100 text-teal-700' },
   api_custom: { label: 'Custom AI', style: 'bg-slate-100 text-slate-700' },
+  api_cloudflare: { label: 'Cloudflare AI', style: 'bg-orange-100 text-orange-700' },
 };
 
 function formatDuration(seconds: number): string {

@@ -48,6 +48,11 @@ export const DEFAULT_AI_SETTINGS: AIProviderSettings = {
       model: '',
       baseUrl: '',
     },
+    cloudflare: {
+      apiKey: '',
+      model: '@cf/meta/llama-3.1-8b-instruct',
+      baseUrl: 'https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/',
+    },
   },
 };
 
@@ -214,6 +219,14 @@ export function loadAISettings(): AIProviderSettings {
       },
       ollama: { ...DEFAULT_AI_SETTINGS.providers.ollama, ...stored.providers?.ollama },
       custom: { ...DEFAULT_AI_SETTINGS.providers.custom, ...stored.providers?.custom },
+      cloudflare: {
+        ...DEFAULT_AI_SETTINGS.providers.cloudflare,
+        ...stored.providers?.cloudflare,
+        model: migrateModelId(
+          stored.providers?.cloudflare?.model,
+          DEFAULT_AI_SETTINGS.providers.cloudflare.model,
+        ),
+      },
     },
   };
 }

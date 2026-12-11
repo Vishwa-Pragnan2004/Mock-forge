@@ -106,6 +106,20 @@ export const AI_PROVIDER_META: Record<AIProviderId, ProviderMetadata> = {
     needsKey: false,
     suggestedModels: [],
   },
+  cloudflare: {
+    id: 'cloudflare',
+    label: 'Cloudflare Workers AI',
+    badge: 'Serverless AI',
+    freeNote:
+      'Run models on Cloudflare edge network. Get an API token at cloudflare.com and your Account ID from the dashboard.',
+    needsKey: true,
+    keyUrl: 'https://dash.cloudflare.com/profile/api-tokens',
+    suggestedModels: [
+      '@cf/meta/llama-3.1-8b-instruct',
+      '@cf/meta/llama-3.2-3b-instruct',
+      '@hf/nousresearch/hermes-2-pro-mistral-7b',
+    ],
+  },
 };
 
 export interface ServerAIHealth {
@@ -1471,6 +1485,7 @@ export async function generateTestWithAI(
     nvidia: 'api_nvidia',
     ollama: 'api_ollama',
     custom: 'api_custom',
+    cloudflare: 'api_cloudflare',
   };
 
   const test: GeneratedTest = {

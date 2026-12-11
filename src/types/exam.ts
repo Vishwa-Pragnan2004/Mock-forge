@@ -10,7 +10,8 @@ export type AIProviderId =
   | 'openrouter'
   | 'nvidia'
   | 'ollama'
-  | 'custom';
+  | 'custom'
+  | 'cloudflare';
 
 export type TestSource =
   | 'demo'
@@ -20,7 +21,8 @@ export type TestSource =
   | 'api_openrouter'
   | 'api_nvidia'
   | 'api_ollama'
-  | 'api_custom';
+  | 'api_custom'
+  | 'api_cloudflare';
 
 export interface QuestionTypeMix {
   type: QuestionType;
