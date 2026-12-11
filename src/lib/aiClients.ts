@@ -521,6 +521,64 @@ async function generateForProvider(
       });
     }
   }
+
+  // Shortfall recovery: keep generating until this provider reaches its count
+  // target or no forward progress is made. The AI often returns fewer questions
+  // than requested per batch, so we top up to hit the allocation.
+  let providerTopUpRounds = 0;
+  while (collected.length < count && providerTopUpRounds < 5) {
+    providerTopUpRounds += 1;
+    const missing = count - collected.length;
+    const existingStems = new Set(collected.map((q) => q.prompt.slice(0, 90)));
+    const avoidStems = collected
+      .slice(-20)
+      .map((q) => `[${q.topic}] ${q.prompt.slice(0, 90)}`);
+
+    // Scale the mix for just the missing count
+    const topUpMix = baseMix.map((m) => ({
+      ...m,
+      count: Math.max(1, Math.round((m.count / baseTotal) * missing)),
+    }));
+
+    const topUpPrompt = buildSectionPrompt(blueprint, { ...scaledSection, questionMix: topUpMix }, {
+      batchIndex: 0,
+      totalBatches: 1,
+      countOverride: topUpMix.reduce((s, m) => s + m.count, 0),
+      mixOverride: topUpMix.filter((m) => m.count > 0),
+      avoidStems,
+      syllabusOverride: part,
+      focusNote: part,
+    });
+
+    const before = collected.length;
+    try {
+      opts.onPrompt?.(candidate.id, candidate.model, topUpPrompt);
+      const reply = await callServerAIRaw(topUpPrompt, candidate.override, true, opts.signal);
+      recordActivity(opts.onActivity, reply.provider, reply.model, {
+        status: 'success',
+        produced: 0,
+      });
+      const parsed = parseAIQuestionsResponse(reply.text, { ...scaledSection, questionMix: topUpMix }, targetSectionId);
+      const fresh = parsed.questions
+        .filter((q) => !existingStems.has(q.prompt.slice(0, 90)))
+        .map((q) => ({ ...q, sourceProvider: reply.provider, sourceModel: reply.model }));
+      creditQuestions(opts.onActivity, reply.provider, reply.model, fresh.length);
+      collected.push(...fresh);
+    } catch (err) {
+      if (opts.signal?.aborted) {
+        throw new Error('Generation cancelled.');
+      }
+      recordActivity(opts.onActivity, candidate.id, candidate.model, {
+        status: 'failed',
+        produced: 0,
+        note: err instanceof Error ? err.message : 'AI request failed',
+      });
+      break;
+    }
+
+    if (collected.length === before) break; // No forward progress
+  }
+
   return collected;
 }
 
