@@ -4,6 +4,7 @@ export const EXAM_PRESETS: ExamBlueprint[] = [
   {
     id: 'preset-jee-main',
     name: 'JEE Main (B.E./B.Tech)',
+    examGoal: 'JEE Main 2026 (B.E./B.Tech)',
     description:
       'Physics, Chemistry, Mathematics with Single-Choice MCQs and Numerical (NAT) questions under +4 / -1 marking.',
     category: 'Engineering',
@@ -62,6 +63,7 @@ export const EXAM_PRESETS: ExamBlueprint[] = [
   {
     id: 'preset-cat',
     name: 'CAT (MBA Entrance)',
+    examGoal: 'CAT 2026 (MBA Entrance)',
     description:
       'Sectionally timed 40-minute locked sections: VARC, DILR (with caselet sets), and QA with TITA numericals and on-screen calculator.',
     category: 'Management',
@@ -122,6 +124,7 @@ export const EXAM_PRESETS: ExamBlueprint[] = [
   {
     id: 'preset-upsc-gs',
     name: 'UPSC CSE Prelims (GS Paper I)',
+    examGoal: 'UPSC CSE Prelims 2026 (GS Paper I)',
     description:
       '100 analytical statement-based MCQs across Polity, Economy, History, Geography, Environment, and Science with +2 / -0.67 marking.',
     category: 'Civil Services',
@@ -152,6 +155,7 @@ export const EXAM_PRESETS: ExamBlueprint[] = [
   {
     id: 'preset-gate-cs',
     name: 'GATE (Computer Science & IT)',
+    examGoal: 'GATE 2026 (Computer Science & IT)',
     description:
       'General Aptitude + Core CS combining Single MCQs, Multiple-Select MSQs, and Numerical NAT questions with virtual calculator.',
     category: 'Engineering',
@@ -196,6 +200,7 @@ export const EXAM_PRESETS: ExamBlueprint[] = [
   {
     id: 'preset-custom',
     name: 'Custom Exam Blueprint',
+    examGoal: 'Custom Exam',
     description:
       'Start clean with one section and tailor sections, question formats, marking scheme, and syllabus to any exam.',
     category: 'Custom',
@@ -223,6 +228,7 @@ export const EXAM_PRESETS: ExamBlueprint[] = [
   {
     id: 'preset-neet-ug',
     name: 'NEET UG (Medical)',
+    examGoal: 'NEET UG 2026 (Medical)',
     description:
       'Physics, Chemistry, Botany & Zoology — 200 single-choice MCQs (+4 / -1), 180 minutes, NCERT-based syllabus.',
     category: 'Medical',
@@ -291,6 +297,7 @@ export const EXAM_PRESETS: ExamBlueprint[] = [
   {
     id: 'preset-ssc-cgl',
     name: 'SSC CGL (Staff Selection Commission)',
+    examGoal: 'SSC CGL 2026 (Tier I)',
     description:
       'Tier I: General Intelligence & Reasoning, General Awareness, Quantitative Aptitude, English Comprehension — 100 questions (+2 / -0.5), 60 minutes.',
     category: 'Government Jobs',
@@ -359,6 +366,7 @@ export const EXAM_PRESETS: ExamBlueprint[] = [
   {
     id: 'preset-rrb-ntpc',
     name: 'RRB NTPC (Railway Recruitment)',
+    examGoal: 'RRB NTPC 2026 (CBT-1)',
     description:
       'Mathematics, General Intelligence & Reasoning, General Awareness — 100 MCQs (+1 / -0.33), 90 minutes, CBT-1 pattern.',
     category: 'Government Jobs',
@@ -414,6 +422,7 @@ export const EXAM_PRESETS: ExamBlueprint[] = [
   {
     id: 'preset-cuet-ug',
     name: 'CUET UG (Common University Entrance Test)',
+    examGoal: 'CUET UG 2026 (Common University Entrance Test)',
     description:
       'Section I (Language), Section II (Domain Subjects), Section III (General Test) — NCERT Class 12 syllabus based MCQs.',
     category: 'University Entrance',
@@ -469,6 +478,7 @@ export const EXAM_PRESETS: ExamBlueprint[] = [
   {
     id: 'preset-clat',
     name: 'CLAT (Law Entrance)',
+    examGoal: 'CLAT 2026 (Law Entrance)',
     description:
       'English Language, Current Affairs incl. GK, Legal Reasoning, Logical Reasoning, Quantitative Techniques — comprehension-based MCQs.',
     category: 'Law',
@@ -550,6 +560,7 @@ export const EXAM_PRESETS: ExamBlueprint[] = [
   {
     id: 'preset-ibps-po',
     name: 'IBPS PO (Banking)',
+    examGoal: 'IBPS PO 2026 (Prelims)',
     description:
       'Prelims: English Language, Quantitative Aptitude, Reasoning Ability — 100 MCQs (+1 / -0.25), 60 minutes.',
     category: 'Banking',
