@@ -24,6 +24,7 @@ import type {
   QuestionType,
 } from '../types/exam';
 import { DifficultyMixControl } from './DifficultyMixControl';
+import { NumericInput } from './NumericInput';
 
 interface BlueprintBuilderProps {
   blueprints: ExamBlueprint[];
@@ -304,23 +305,19 @@ export function BlueprintBuilder({
               </div>
 
               {active.timingMode === 'overall' ? (
-                <label className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700">
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700">
                   <Clock className="h-3.5 w-3.5 text-blue-600" />
-                  Total Time (min):
-                  <input
-                    type="number"
+                  <span className="mr-1">Total Time:</span>
+                  <NumericInput
+                    value={active.totalTimeMinutes}
+                    onChange={(v) =>
+                      updateActive((p) => ({ ...p, totalTimeMinutes: v }))
+                    }
                     min={1}
                     max={600}
-                    value={active.totalTimeMinutes}
-                    onChange={(e) =>
-                      updateActive((p) => ({
-                        ...p,
-                        totalTimeMinutes: Math.max(1, Number(e.target.value) || 1),
-                      }))
-                    }
-                    className="w-16 rounded-md border border-slate-300 px-2 py-0.5 text-center font-mono text-xs text-slate-900"
+                    unit="min"
                   />
-                </label>
+                </div>
               ) : (
                 <span className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700">
                   <Clock className="h-3.5 w-3.5 text-blue-600" />
@@ -497,26 +494,23 @@ export function BlueprintBuilder({
                       {secTotal} Qs
                     </span>
                     {active.timingMode === 'sectional' && (
-                      <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700">
+                      <div className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700">
                         <Clock className="h-3.5 w-3.5 text-blue-600" />
-                        <input
-                          type="number"
-                          min={1}
-                          max={300}
+                        <NumericInput
                           value={sec.timeLimitMinutes}
-                          onChange={(e) =>
+                          onChange={(v) =>
                             updateSection(sec.id, (s) => ({
                               ...s,
-                              timeLimitMinutes: Math.max(
-                                1,
-                                Number(e.target.value) || 1,
-                              ),
+                              timeLimitMinutes: v,
                             }))
                           }
-                          className="w-12 text-center font-mono text-xs text-slate-900 focus:outline-none"
+                          min={1}
+                          max={300}
+                          unit="min"
+                          className="min-w-[60px]"
                         />
-                        min
-                      </label>
+                        <span className="ml-0.5">min</span>
+                      </div>
                     )}
                   </div>
 
@@ -587,76 +581,64 @@ export function BlueprintBuilder({
                           ))}
                         </select>
 
-                        <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                        <label className="inline-flex items-center gap-1 text-xs font-medium text-slate-600">
                           Count:
-                          <input
-                            type="number"
-                            min={0}
-                            max={200}
+                          <NumericInput
                             value={qm.count}
-                            onChange={(e) => {
-                              const count = Math.max(
-                                0,
-                                Number(e.target.value) || 0,
-                              );
+                            onChange={(v) => {
                               updateSection(sec.id, (s) => ({
                                 ...s,
                                 questionMix: s.questionMix.map((item, i) =>
-                                  i === qmIdx ? { ...item, count } : item,
+                                  i === qmIdx ? { ...item, count: v } : item,
                                 ),
                               }));
                             }}
-                            className="w-16 rounded-md border border-slate-300 px-2 py-1 text-center font-mono text-xs text-slate-900"
+                            min={0}
+                            max={200}
+                            unit="Qs"
+                            className="min-w-[70px]"
                           />
                         </label>
 
                         <label className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
                           +Marks:
-                          <input
-                            type="number"
-                            step="0.25"
-                            min={0}
+                          <NumericInput
                             value={qm.positiveMarks}
-                            onChange={(e) => {
-                              const positiveMarks = Math.max(
-                                0,
-                                Number(e.target.value) || 0,
-                              );
+                            onChange={(v) => {
                               updateSection(sec.id, (s) => ({
                                 ...s,
                                 questionMix: s.questionMix.map((item, i) =>
                                   i === qmIdx
-                                    ? { ...item, positiveMarks }
+                                    ? { ...item, positiveMarks: v }
                                     : item,
                                 ),
                               }));
                             }}
-                            className="w-16 rounded-md border border-slate-300 px-2 py-1 text-center font-mono text-xs text-slate-900"
+                            min={0}
+                            step={0.25}
+                            unit="+"
+                            className="min-w-[70px]"
                           />
                         </label>
 
                         <label className="inline-flex items-center gap-1 text-xs font-medium text-rose-700">
                           -Negative:
-                          <input
-                            type="number"
-                            step="0.25"
-                            min={0}
+                          <NumericInput
                             value={qm.negativeMarks}
-                            onChange={(e) => {
-                              const negativeMarks = Math.max(
-                                0,
-                                Number(e.target.value) || 0,
-                              );
+                            onChange={(v) => {
                               updateSection(sec.id, (s) => ({
                                 ...s,
                                 questionMix: s.questionMix.map((item, i) =>
                                   i === qmIdx
-                                    ? { ...item, negativeMarks }
+                                    ? { ...item, negativeMarks: v }
                                     : item,
                                 ),
                               }));
                             }}
-                            className="w-16 rounded-md border border-slate-300 px-2 py-1 text-center font-mono text-xs text-slate-900"
+                            min={0}
+                            step={0.25}
+                            unit="-"
+                            className="min-w-[70px]"
                           />
                         </label>
 
@@ -741,28 +723,24 @@ export function BlueprintBuilder({
                 {/* Passage Sets + Advanced toggle */}
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/80 pt-3">
                   <div className="flex flex-wrap items-center gap-3 text-xs">
-                    <label className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
-                      Passage / DI Sets:
-                      <input
-                        type="number"
-                        min={0}
-                        max={20}
+                    <div className="flex items-center gap-2 text-xs">
+                      <NumericInput
                         value={sec.passageSetCount}
-                        onChange={(e) =>
+                        onChange={(v) =>
                           updateSection(sec.id, (s) => ({
                             ...s,
-                            passageSetCount: Math.max(
-                              0,
-                              Number(e.target.value) || 0,
-                            ),
+                            passageSetCount: v,
                           }))
                         }
-                        className="w-14 rounded-md border border-slate-300 bg-white px-1.5 py-0.5 text-center font-mono text-xs"
+                        min={0}
+                        max={20}
+                        unit="sets"
+                        className="min-w-[70px]"
                       />
-                    </label>
-                    <span className="text-[11px] text-slate-400">
-                      (Reading Comprehension / Data Interpretation sets)
-                    </span>
+                      <span className="text-[11px] text-slate-400">
+                        (Reading Comprehension / Data Interpretation sets)
+                      </span>
+                    </div>
                   </div>
 
                   <button
