@@ -339,7 +339,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
             'Cloudflare Workers AI model is required. Set a model like @cf/meta/llama-3.1-8b-instruct in AI Settings.',
           );
         }
-        const url = `${base}/${encodeURIComponent(model)}`;
+        const url = `${base}/${model}`;
         const headers = {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${config.apiKey}`,
