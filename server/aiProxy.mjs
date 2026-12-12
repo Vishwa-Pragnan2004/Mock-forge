@@ -104,7 +104,7 @@ function detectConfiguredProviders(env) {
   if (env.CUSTOM_AI_BASE_URL?.trim() && env.CUSTOM_AI_MODEL?.trim()) {
     configured.push('custom');
   }
-  if (env.CLOUDFLARE_API_KEY?.trim() && env.CLOUDFLARE_ACCOUNT_ID?.trim()) {
+  if (env.CLOUDFLARE_API_TOKEN?.trim() && env.CLOUDFLARE_ACCOUNT_ID?.trim()) {
     configured.push('cloudflare');
   }
   return configured;
@@ -183,7 +183,7 @@ function buildEnvProviderConfig(env, provider, configured, overrideModel) {
     nvidia: env.NVIDIA_API_KEY || '',
     ollama: 'ollama',
     custom: env.CUSTOM_AI_API_KEY || '',
-    cloudflare: env.CLOUDFLARE_API_KEY || '',
+    cloudflare: env.CLOUDFLARE_API_TOKEN || '',
   };
   const modelMap = {
     gemini: env.GEMINI_MODEL || DEFAULT_MODELS.gemini,
