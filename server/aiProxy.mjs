@@ -346,15 +346,9 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
         };
 
         const body = {
-          messages: [
-            {
-              role: 'system',
-              content: expectJson
-                ? 'You are an expert competitive exam paper setter. Return strictly valid JSON only.'
-                : 'You are a helpful academic verification assistant.',
-            },
-            { role: 'user', content: prompt },
-          ],
+          prompt: expectJson
+            ? `You are an expert competitive exam paper setter. Return strictly valid JSON only.\n\nUser: ${prompt}\n\nAssistant:`
+            : `You are a helpful academic verification assistant.\n\nUser: ${prompt}\n\nAssistant:`,
         };
         if (expectJson) {
           body.max_tokens = 4000;
@@ -387,8 +381,11 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
               throw lastModelErr;
             }
             if (!res.ok) {
+              const cfMsg = data?.errors?.[0]?.message || data?.error?.message || '';
               lastModelErr = new Error(
-                data?.error?.message || `Cloudflare Workers AI error (${res.status})`,
+                cfMsg
+                  ? `Cloudflare Workers AI error (${res.status}): ${cfMsg}`
+                  : `Cloudflare Workers AI error (${res.status})`,
               );
               throw lastModelErr;
             }
