@@ -14,7 +14,7 @@ const PROVIDER_LABELS = {
 const DEFAULT_MODELS = {
   gemini: 'gemini-3.5-flash',
   groq: 'openai/gpt-oss-120b',
-  openrouter: 'meta-llama/llama-3.2-3b-instruct',
+  openrouter: 'openrouter/free',
   nvidia: 'nvidia/nemotron-3.5-lightning-30b-a3b',
   ollama: 'qwen2.5:7b',
   custom: '',
@@ -35,8 +35,10 @@ const DEFAULT_URLS = {
 // rate-limited. OpenRouter free tier has been removed — all models now
 // require paid credits. Fast non-reasoning models first (fit Vercel's timeout).
 const OPENROUTER_MODEL_FALLBACKS = [
-  'qwen/qwen3.7-plus',
-  'meta-llama/llama-3.1-8b-instruct',
+  'openrouter/free',
+  'google/gemma-4-26b-a4b-it:free',
+  'nvidia/nemotron-3-ultra-550b-a55b:free',
+
 ];
 
 // Gemini models tried in order when the primary model is empty or rate-limited
@@ -124,13 +126,13 @@ export function resolveServerProvider(env, override) {
       }
       throw new Error(
         `${PROVIDER_LABELS[p] || p} is not configured in server .env. ` +
-          `Set ${p.toUpperCase()}_API_KEY (or provide a key in AI Settings).`,
+        `Set ${p.toUpperCase()}_API_KEY (or provide a key in AI Settings).`,
       );
     }
     if (!hasModel) {
       throw new Error(
         `Model ID is required for ${PROVIDER_LABELS[p] || p}. ` +
-          `Enter a model in AI Settings or switch to a server-configured provider.`,
+        `Enter a model in AI Settings or switch to a server-configured provider.`,
       );
     }
     const needsKey = p !== 'ollama' && p !== 'custom';
@@ -225,19 +227,19 @@ function validateProviderKeyMismatch(provider, apiKey) {
   if (key.startsWith('gsk_') && provider !== 'groq') {
     throw new Error(
       "This API key starts with 'gsk_', which is a Groq Cloud key — not a " +
-        `${PROVIDER_LABELS[provider] || provider} key. Switch provider to Groq Cloud (or set GROQ_API_KEY in .env).`,
+      `${PROVIDER_LABELS[provider] || provider} key. Switch provider to Groq Cloud (or set GROQ_API_KEY in .env).`,
     );
   }
   if (key.startsWith('sk-or-') && provider !== 'openrouter') {
     throw new Error(
       "This API key starts with 'sk-or-', which is an OpenRouter key — not a " +
-        `${PROVIDER_LABELS[provider] || provider} key. Switch provider to OpenRouter (:free).`,
+      `${PROVIDER_LABELS[provider] || provider} key. Switch provider to OpenRouter (:free).`,
     );
   }
   if (key.startsWith('nvapi-') && provider !== 'nvidia') {
     throw new Error(
       "This API key starts with 'nvapi-', which is an NVIDIA NIM key — not a " +
-        `${PROVIDER_LABELS[provider] || provider} key. Switch provider to NVIDIA NIM.`,
+      `${PROVIDER_LABELS[provider] || provider} key. Switch provider to NVIDIA NIM.`,
     );
   }
   if ((key.startsWith('AIza') || key.startsWith('AQ.')) && provider !== 'gemini') {
@@ -259,17 +261,17 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
   }
   validateProviderKeyMismatch(config.provider, config.apiKey);
 
-  const maxAttempts = 2;
+  const maxAttempts = 3;
   let lastErr = null;
 
   // Combine the caller's abort signal (from the client fetch) with the
   // per-request timeout so cancelling generation also stops the upstream call.
-  // 20s per attempt, 2 attempts (~41s with sleeps) fits within Vercel's
-  // 60s serverless function limit; local Node has no limit. Created per-attempt
+  // 60s per attempt, 3 attempts (~180s with sleeps) fits within Vercel's
+  // 500s serverless function limit; local Node has no limit. Created per-attempt
   // so each retry gets a fresh timeout window.
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const timeoutSignal = AbortSignal.timeout(20000);
+    const timeoutSignal = AbortSignal.timeout(60000);
     const fetchSignal = signal
       ? AbortSignal.any([timeoutSignal, signal])
       : timeoutSignal;
@@ -358,8 +360,9 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
           body.max_tokens = 4000;
         }
 
+        let lastModelErr = null;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
-          const timeoutSignal = AbortSignal.timeout(20000);
+          const timeoutSignal = AbortSignal.timeout(60000);
           const cfFetchSignal = signal
             ? AbortSignal.any([timeoutSignal, signal])
             : timeoutSignal;
@@ -441,8 +444,8 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
       const modelList =
         fallbackModels.length > 0
           ? Array.from(
-              new Set([config.model, ...fallbackModels].filter(Boolean)),
-            )
+            new Set([config.model, ...fallbackModels].filter(Boolean)),
+          )
           : [config.model];
 
       let lastModelErr = null;
