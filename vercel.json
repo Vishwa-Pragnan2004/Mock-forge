@@ -11,7 +11,7 @@
   ],
   "functions": {
     "api/[...route].mjs": {
-      "maxDuration": 500
+      "maxDuration": 300
     }
   }
 }

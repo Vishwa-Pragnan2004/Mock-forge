@@ -266,12 +266,12 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
 
   // Combine the caller's abort signal (from the client fetch) with the
   // per-request timeout so cancelling generation also stops the upstream call.
-  // 60s per attempt, 3 attempts (~180s with sleeps) fits within Vercel's
-  // 500s serverless function limit; local Node has no limit. Created per-attempt
+  // 45s per attempt, 3 attempts (~140s with sleeps) fits within Vercel's
+  // 300s serverless function limit; local Node has no limit. Created per-attempt
   // so each retry gets a fresh timeout window.
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const timeoutSignal = AbortSignal.timeout(60000);
+    const timeoutSignal = AbortSignal.timeout(45000);
     const fetchSignal = signal
       ? AbortSignal.any([timeoutSignal, signal])
       : timeoutSignal;
@@ -356,7 +356,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
 
         let lastModelErr = null;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
-          const timeoutSignal = AbortSignal.timeout(60000);
+          const timeoutSignal = AbortSignal.timeout(45000);
           const cfFetchSignal = signal
             ? AbortSignal.any([timeoutSignal, signal])
             : timeoutSignal;
