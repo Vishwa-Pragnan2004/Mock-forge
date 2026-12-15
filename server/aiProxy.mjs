@@ -31,14 +31,14 @@ const DEFAULT_URLS = {
   cloudflare: 'https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/',
 };
 
-// Paid OpenRouter models tried in order when the primary model is empty or
-// rate-limited. OpenRouter free tier has been removed — all models now
-// require paid credits. Fast non-reasoning models first (fit Vercel's timeout).
+// Free OpenRouter models tried in order when the primary model is empty or
+// rate-limited. OpenRouter free tier models are suffixed with :free.
+// Paid models (no :free suffix) will return 402 Insufficient Credits and are
+// skipped automatically by the :free guard below.
 const OPENROUTER_MODEL_FALLBACKS = [
   'openrouter/free',
   'google/gemma-4-26b-a4b-it:free',
-  'nvidia/nemotron-3-ultra-550b-a55b:free',
-
+  'meta-llama/llama-3.2-3b-instruct:free',
 ];
 
 // Gemini models tried in order when the primary model is empty or rate-limited
@@ -441,9 +441,25 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
       const modelList =
         fallbackModels.length > 0
           ? Array.from(
-            new Set([config.model, ...fallbackModels].filter(Boolean)),
-          )
+              new Set([config.model, ...fallbackModels].filter(Boolean)),
+            )
           : [config.model];
+
+      // OpenRouter guard: only send :free models. Paid models (no :free
+      // suffix, or not openrouter/free) return 402 Insufficient Credits and
+      // will never succeed — skip them entirely instead of burning attempts.
+      if (config.provider === 'openrouter') {
+        const freeModels = modelList.filter(
+          (m) => m.endsWith(':free') || m === 'openrouter/free',
+        );
+        if (freeModels.length === 0) {
+          throw new Error(
+            'OpenRouter requires a free model (:free suffix). Set OPENROUTER_MODEL to e.g. meta-llama/llama-3.2-3b-instruct:free in .env or AI Settings.',
+          );
+        }
+        modelList.length = 0;
+        modelList.push(...freeModels);
+      }
 
       let lastModelErr = null;
       for (const model of modelList) {
