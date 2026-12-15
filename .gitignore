@@ -14,7 +14,9 @@ dist-ssr
 .env
 .env.*
 !.env.example
-test-cloudflare.mjs
+test-openrouter.mjs
+test-ai-complete-openrouter.mjs
+test-ai-complete-nvidia.mjs
 
 # Editor directories and files
 .vscode/*

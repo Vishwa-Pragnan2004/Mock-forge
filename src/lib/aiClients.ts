@@ -302,14 +302,17 @@ interface FailoverGenOptions {
 }
 
 /**
- * Calls the AI for one batch by hitting ALL provider candidates IN PARALLEL
- * (so Gemini, Groq and OpenRouter are queried simultaneously instead of
- * waiting turn-by-turn). As each settles, its success/failure is written to the
- * live activity log. Questions from every responding provider are merged
- * (deduped by prompt stem) up to `minCount`, each tagged with its source.
+ * Calls the AI for one batch using primary + hedged fallback.
  *
- * This both saves wall-clock time and makes the paper resilient: if one API is
- * rate-limited/empty, the others still deliver questions for the batch.
+ * Strategy:
+ *  1. Start with the PRIMARY (fastest healthy) provider immediately.
+ *  2. After a short hedge delay (8s), if the primary hasn't returned, start
+ *     backup providers in parallel so slow providers don't stall the run.
+ *  3. Cap concurrent in-flight calls at MAX_CONCURRENT_CALLS (3) so we don't
+ *     blast all providers simultaneously.
+ *  4. Client-side circuit breaker skips providers the server flagged as
+ *     rate-limited / out of credits / auth-failed.
+ *  5. Merge results round-robin across providers that responded.
  */
 async function generateWithFailover<T>(
   prompt: string,
@@ -325,76 +328,142 @@ async function generateWithFailover<T>(
     throw new Error('No AI providers are configured.');
   }
 
-  // Pre-seed a "pending" row for every candidate so the UI immediately shows
-  // that all providers are being called concurrently (not one-by-one).
-  for (const candidate of candidates) {
+  // Filter out circuit-broken providers
+  const healthyCandidates = candidates.filter(
+    (c) => !isClientCircuitBroken(c.id, c.model),
+  );
+  if (healthyCandidates.length === 0) {
+    for (const c of candidates) {
+      if (isClientCircuitBroken(c.id, c.model)) {
+        recordActivity(opts.onActivity, c.id, c.model, {
+          status: 'failed',
+          produced: 0,
+          note: 'Provider on cooldown (rate-limited or out of credits).',
+        });
+      }
+    }
+    throw new Error('All AI providers are on cooldown. Try again shortly.');
+  }
+
+  // Pre-seed activity rows for healthy providers only
+  for (const candidate of healthyCandidates) {
     ensureActivity(opts.onActivity, candidate.id, candidate.model);
   }
 
-  const tasks = candidates.map(async (candidate) => {
+  const warnings: string[] = [];
+
+  // Helper: run a single provider call with concurrency limiting + circuit break
+  const runOne = async (candidate: ProviderCandidate): Promise<
+    | { items: Array<{ item: T; provider: AIProviderId; model: string }>; warnings: string[] }
+    | null
+  > => {
     if (opts.signal?.aborted) throw new Error('Generation cancelled.');
     try {
-      opts.onPrompt?.(candidate.id, candidate.model, prompt);
-      const reply = await callServerAIRaw(
-        prompt,
-        candidate.override,
-        true,
-        opts.signal,
-      );
-      const parsed = parse(reply.text);
-      recordActivity(opts.onActivity, candidate.id, candidate.model, {
-        status: 'success',
-        produced: 0,
-      });
-      return {
-        items: parsed.items.map((item) => ({
-          item,
-          provider: reply.provider,
-          model: reply.model,
-        })),
-        warnings: parsed.warnings,
-      };
+      await acquireCallSlot();
+      try {
+        opts.onPrompt?.(candidate.id, candidate.model, prompt);
+        const reply = await callServerAIRaw(
+          prompt, candidate.override, true, opts.signal,
+        );
+        const parsed = parse(reply.text);
+        recordActivity(opts.onActivity, candidate.id, candidate.model, {
+          status: 'success', produced: 0,
+        });
+        return {
+          items: parsed.items.map((item) => ({
+            item, provider: reply.provider, model: reply.model,
+          })),
+          warnings: parsed.warnings,
+        };
+      } finally {
+        releaseCallSlot();
+      }
     } catch (err) {
+      const classified = classifyClientError(err);
+      tripClientCircuit(candidate.id, candidate.model, classified.code, classified.retryAfterMs);
       const msg = err instanceof Error ? err.message : 'AI request failed';
       recordActivity(opts.onActivity, candidate.id, candidate.model, {
-        status: 'failed',
-        produced: 0,
-        note: msg,
+        status: 'failed', produced: 0, note: msg,
       });
       return null;
     }
-  });
+  };
 
-  const settled = await Promise.all(tasks);
-  const results = settled.filter(
-    (r): r is {
+  const HEDGE_DELAY_MS = 8000;
+
+  // Primary provider: start immediately (don't await yet — hedge timer runs
+  // concurrently so slow providers don't stall the run).
+  const primary = healthyCandidates[0];
+  const primaryPromise = runOne(primary);
+
+  // Hedge timer: if primary is slow, start backups in parallel
+  let hedgeFired = false;
+  let backupPromise:
+    | Promise<
+        Array<{
+          items: Array<{ item: T; provider: AIProviderId; model: string }>;
+          warnings: string[];
+        } | null>
+      >
+    | null = null;
+
+  const hedgeTimeout = setTimeout(() => {
+    hedgeFired = true;
+    backupPromise = Promise.all(
+      healthyCandidates.slice(1).map((c) => runOne(c)),
+    );
+  }, HEDGE_DELAY_MS);
+
+  // Wait for primary
+  const primaryResult = await primaryPromise;
+  clearTimeout(hedgeTimeout);
+
+  // If primary succeeded with enough questions, return early
+  if (primaryResult && primaryResult.items.length >= minCount) {
+    return { items: primaryResult.items, warnings: primaryResult.warnings };
+  }
+
+  // Start backups if hedge hasn't fired yet
+  if (!hedgeFired && !backupPromise) {
+    backupPromise = Promise.all(
+      healthyCandidates.slice(1).map((c) => runOne(c)),
+    );
+  }
+  const backupSettled: Array<{
+    items: Array<{ item: T; provider: AIProviderId; model: string }>;
+    warnings: string[];
+  } | null> = await (backupPromise ??
+    Promise.resolve([] as Array<{
       items: Array<{ item: T; provider: AIProviderId; model: string }>;
       warnings: string[];
-    } => r !== null && r.items.length > 0,
-  );
+    } | null>));
 
-  if (results.length === 0) {
+  // Merge results: primary first, then backups round-robin
+  const allResults: Array<{
+    items: Array<{ item: T; provider: AIProviderId; model: string }>;
+    warnings: string[];
+  }> = [];
+  if (primaryResult) allResults.push(primaryResult);
+  for (const r of backupSettled) {
+    if (r) {
+      allResults.push(r);
+      warnings.push(...r.warnings);
+    }
+  }
+
+  if (allResults.length === 0) {
     throw new Error('All AI providers failed or returned no questions.');
   }
 
-  // Merge questions from every provider that responded, ROUND-ROBIN across
-  // providers (one from each in turn) so no single fast provider starves the
-  // others. Deduped by prompt stem, capped at the requested count, preserving
-  // each item's source. This ensures OpenRouter/NVIDIA actually contribute
-  // instead of being dropped once Gemini/Groq fill the batch.
+  // Merge round-robin across providers
   const seen = new Set<string>();
   const merged: Array<{ item: T; provider: AIProviderId; model: string }> = [];
-  const warnings: string[] = [];
-  for (const r of results) warnings.push(...r.warnings);
-
-  // Per-provider queues of not-yet-added entries.
-  const queues = results.map((r) => [...r.items]);
+  const queues = allResults.map((r) => [...r.items]);
   let progressed = true;
   while (merged.length < minCount && progressed) {
     progressed = false;
     for (const q of queues) {
       if (merged.length >= minCount) break;
-      // Find the next non-duplicate entry for this provider.
       while (q.length > 0) {
         const entry = q.shift()!;
         const stem = stemOf(entry.item);
@@ -610,8 +679,31 @@ async function generateSectionWithSplit(
   candidates: ProviderCandidate[],
   opts: FailoverGenOptions,
 ): Promise<TestQuestion[]> {
-  const parts = candidates.length;
-  const plan = await planSyllabusParts(blueprint, section, parts, candidates, opts);
+  // Filter out circuit-broken providers so we don't waste time on dead ones.
+  const healthyCandidates = candidates.filter(
+    (c) => !isClientCircuitBroken(c.id, c.model),
+  );
+  if (healthyCandidates.length === 0) {
+    for (const c of candidates) {
+      if (isClientCircuitBroken(c.id, c.model)) {
+        recordActivity(opts.onActivity, c.id, c.model, {
+          status: 'failed',
+          produced: 0,
+          note: 'Provider on cooldown (rate-limited or out of credits).',
+        });
+      }
+    }
+    return [];
+  }
+
+  const parts = healthyCandidates.length;
+  const plan = await planSyllabusParts(
+    blueprint,
+    section,
+    parts,
+    healthyCandidates,
+    opts,
+  );
 
   // +20% overage, distributed across providers (at least 1 each).
   const overageTotal = Math.ceil(totalCount * 1.2);
@@ -620,12 +712,12 @@ async function generateSectionWithSplit(
     Math.ceil(overageTotal / parts),
   );
 
-  for (const c of candidates) {
+  for (const c of healthyCandidates) {
     ensureActivity(opts.onActivity, c.id, c.model);
   }
 
   const perProviderResults = await Promise.all(
-    candidates.map((c, i) =>
+    healthyCandidates.map((c, i) =>
       generateForProvider(
         blueprint,
         section,
@@ -726,6 +818,105 @@ const activityStore = new Map<AIProviderId, ProviderActivityEntry>();
 
 function resetActivity(): void {
   activityStore.clear();
+}
+
+/**
+ * Client-side circuit breaker: (provider, model) -> { cooldownUntilMs }.
+ * Skips providers that the server flagged as rate-limited, out of credits,
+ * or auth-failed so subsequent batches don't waste time on dead providers.
+ */
+const clientCircuitBreaker = new Map<string, { cooldownUntilMs: number }>();
+
+function isClientCircuitBroken(provider: string, model: string): boolean {
+  const key = `${provider}:${model}`;
+  const entry = clientCircuitBreaker.get(key);
+  if (!entry) return false;
+  if (Date.now() > entry.cooldownUntilMs) {
+    clientCircuitBreaker.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function tripClientCircuit(
+  provider: string,
+  model: string,
+  code: string,
+  retryAfterMs?: number,
+): void {
+  const key = `${provider}:${model}`;
+  let cooldownMs = 30000;
+  if (code === 'NO_CREDITS' || code === 'AUTH_ERROR') cooldownMs = 300000;
+  else if (code === 'RATE_LIMITED') cooldownMs = retryAfterMs ?? 60000;
+  else if (code === 'MODEL_RETIRED') cooldownMs = 86400000;
+  else if (code === 'UNSUPPORTED_PARAM') cooldownMs = 300000;
+  clientCircuitBreaker.set(key, { cooldownUntilMs: Date.now() + cooldownMs });
+}
+
+/**
+ * Concurrency limiter: caps in-flight /api/ai-complete requests from the
+ * browser so we don't blast all providers simultaneously (max 3 concurrent).
+ */
+const MAX_CONCURRENT_CALLS = 3;
+let activeCalls = 0;
+let callQueue: Array<{ resolve: () => void }> = [];
+
+function acquireCallSlot(): Promise<void> {
+  if (activeCalls < MAX_CONCURRENT_CALLS) {
+    activeCalls += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    callQueue.push({ resolve });
+  });
+}
+
+function releaseCallSlot(): void {
+  activeCalls -= 1;
+  const next = callQueue.shift();
+  if (next) {
+    activeCalls += 1;
+    next.resolve();
+  }
+}
+
+/**
+ * Extract structured error metadata from a server error response, if present.
+ */
+function classifyClientError(err: unknown): {
+  code: string;
+  retryable: boolean;
+  retryAfterMs?: number;
+} {
+  if (err instanceof Error) {
+    // Try to parse structured error from message if it contains JSON
+    try {
+      const parsed = JSON.parse(err.message);
+      if (parsed.code) {
+        return {
+          code: parsed.code,
+          retryable: parsed.retryable !== false,
+          retryAfterMs: parsed.retryAfterMs,
+        };
+      }
+    } catch {
+      // Not JSON, fall through to string matching
+    }
+    const msg = err.message.toLowerCase();
+    if (/insufficient credits|no credits/i.test(msg))
+      return { code: 'NO_CREDITS', retryable: false };
+    if (/unauthorized|forbidden|invalid.*key/i.test(msg))
+      return { code: 'AUTH_ERROR', retryable: false };
+    if (/rate.?limit|high demand|overloaded/i.test(msg))
+      return { code: 'RATE_LIMITED', retryable: true };
+    if (/not found|retired|deprecated/i.test(msg))
+      return { code: 'MODEL_RETIRED', retryable: false };
+    if (/bad request|unsupported|invalid parameter/i.test(msg))
+      return { code: 'UNSUPPORTED_PARAM', retryable: false };
+    if (/timeout|fetch|ECONNREFUSED|ECONNRESET/i.test(msg))
+      return { code: 'TIMEOUT', retryable: true };
+  }
+  return { code: 'UNKNOWN', retryable: false };
 }
 
 /**

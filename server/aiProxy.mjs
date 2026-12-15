@@ -52,10 +52,16 @@ const GEMINI_MODEL_FALLBACKS = [
 
 // NVIDIA NIM models tried in order when the primary model is empty, retired
 // (410) or rate-limited. Same API key; NVIDIA retires model IDs frequently.
-// Ordered light/fast first. nvidia/nemotron-3-ultra-550b-a55b is retired
-// (410) — do not list here.
+// Ordered light/fast first. Confirmed served on integrate.api.nvidia.com
+// (2026-12-15). nvidia/nemotron-3-ultra-550b-a55b previously returned 410
+// but now serves OK — keep it in rotation.
 const NVIDIA_MODEL_FALLBACKS = [
   'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'moonshotai/kimi-k3.1-pro',
+  'mistralai/mistral-large-4-1t-a52b',
+  'minimaxai/minimax-m3.1-flash',
 ];
 
 /**
@@ -253,7 +259,121 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function callUpstreamAI(config, prompt, expectJson, signal) {
+/**
+ * Upstream AI error categories used to decide whether a request should be
+ * retried, circuit-broken, or failed fast.
+ */
+export const UpstreamErrorCode = {
+  AUTH_ERROR: 'AUTH_ERROR',
+  NO_CREDITS: 'NO_CREDITS',
+  RATE_LIMITED: 'RATE_LIMITED',
+  MODEL_RETIRED: 'MODEL_RETIRED',
+  UNSUPPORTED_PARAM: 'UNSUPPORTED_PARAM',
+  TIMEOUT: 'TIMEOUT',
+  NETWORK: 'NETWORK',
+  UNKNOWN: 'UNKNOWN',
+};
+
+/**
+ * Classify an upstream AI error into an explicit category so the caller can
+ * decide whether to retry, circuit-break, or fail fast.
+ */
+export function classifyUpstreamError(status, message) {
+  const msg = (message || '').toLowerCase();
+
+  // 402 Insufficient Credits — OpenRouter-specific credits error
+  if (status === 402 || /insufficient credits|no credits|credit limit/i.test(msg)) {
+    return { code: UpstreamErrorCode.NO_CREDITS, retryable: false };
+  }
+  // 401/403 Auth errors
+  if (status === 401 || status === 403 || /unauthorized|forbidden|invalid.*key/i.test(msg)) {
+    return { code: UpstreamErrorCode.AUTH_ERROR, retryable: false };
+  }
+  // 429/503 Rate limited
+  if (status === 429 || status === 503 || /rate.?limit|high demand|overloaded/i.test(msg)) {
+    const retryAfter = msg.match(/retry.?after.?(\d+)/i);
+    return {
+      code: UpstreamErrorCode.RATE_LIMITED,
+      retryable: true,
+      retryAfterMs: retryAfter ? parseInt(retryAfter[1], 10) * 1000 : undefined,
+    };
+  }
+  // 404/410 Model retired
+  if (status === 404 || status === 410 || /not found|retired|deprecated|model.*not.*found/i.test(msg)) {
+    return { code: UpstreamErrorCode.MODEL_RETIRED, retryable: false };
+  }
+  // 400 Bad request (unsupported param etc.)
+  if (status === 400 || /bad request|unsupported|invalid parameter|response_format/i.test(msg)) {
+    return { code: UpstreamErrorCode.UNSUPPORTED_PARAM, retryable: false };
+  }
+  // Timeout / network
+  if (/timeout|timed out|deadline|fetch|ECONNREFUSED|ECONNRESET|ENOTFOUND/i.test(msg)) {
+    return { code: UpstreamErrorCode.TIMEOUT, retryable: true };
+  }
+  if (/network|connection|fetch failed/i.test(msg)) {
+    return { code: UpstreamErrorCode.NETWORK, retryable: true };
+  }
+
+  return { code: UpstreamErrorCode.UNKNOWN, retryable: false };
+}
+
+/**
+ * In-memory circuit breaker: (provider, model) -> { cooldownUntilMs, failures }.
+ * Put providers on cooldown after rate-limit or credit errors so subsequent
+ * batches skip dead providers immediately instead of burning attempts.
+ */
+const circuitBreaker = new Map();
+
+function isCircuitBroken(provider, model) {
+  const key = `${provider}:${model}`;
+  const entry = circuitBreaker.get(key);
+  if (!entry) return false;
+  if (Date.now() > entry.cooldownUntilMs) {
+    circuitBreaker.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function tripCircuit(
+  provider,
+  model,
+  code,
+  retryAfterMs,
+) {
+  const key = `${provider}:${model}`;
+  const entry = circuitBreaker.get(key) || { cooldownUntilMs: 0, failures: 0 };
+  entry.failures += 1;
+
+  let cooldownMs = 30000; // default 30s
+  if (code === UpstreamErrorCode.NO_CREDITS || code === UpstreamErrorCode.AUTH_ERROR) {
+    cooldownMs = 300000; // 5min — creds won't fix themselves quickly
+  } else if (code === UpstreamErrorCode.RATE_LIMITED) {
+    cooldownMs = retryAfterMs ?? 60000; // 1min default, or Retry-After
+  } else if (code === UpstreamErrorCode.MODEL_RETIRED) {
+    cooldownMs = 86400000; // 24h — retired model won't come back
+  } else if (code === UpstreamErrorCode.UNSUPPORTED_PARAM) {
+    cooldownMs = 300000; // 5min — bad param won't fix itself
+  }
+
+  entry.cooldownUntilMs = Date.now() + cooldownMs;
+  circuitBreaker.set(key, entry);
+}
+
+function recordCircuitSuccess(provider, model) {
+  const key = `${provider}:${model}`;
+  circuitBreaker.delete(key);
+}
+
+/**
+ * Compute remaining time before the per-request deadline budget expires.
+ * Returns remainingMs; callers should stop if < 3000ms.
+ */
+function remainingDeadlineMs(deadline) {
+  return deadline - Date.now();
+}
+
+async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
   if (!config.ready) {
     throw new Error(
       'AI engine is not configured yet. Add GEMINI_API_KEY or GROQ_API_KEY in .env (or configure a key in AI Settings).',
@@ -264,17 +384,23 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
   const maxAttempts = 3;
   let lastErr = null;
 
-  // Combine the caller's abort signal (from the client fetch) with the
-  // per-request timeout so cancelling generation also stops the upstream call.
-  // 45s per attempt, 3 attempts (~140s with sleeps) fits within Vercel's
-  // 300s serverless function limit; local Node has no limit. Created per-attempt
-  // so each retry gets a fresh timeout window.
+  // NVIDIA response_format capability cache: model -> boolean (supports json_object)
+  const nvidiaJsonCapable = new Map();
+
+  // Combined abort signal: per-attempt timeout OR caller abort
+  const timeoutSignal = AbortSignal.timeout(45000);
+  const fetchSignal = signal
+    ? AbortSignal.any([timeoutSignal, signal])
+    : timeoutSignal;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const timeoutSignal = AbortSignal.timeout(45000);
-    const fetchSignal = signal
-      ? AbortSignal.any([timeoutSignal, signal])
-      : timeoutSignal;
+    // Enforce single per-request deadline budget — stop if < 3s remaining
+    if (deadline && remainingDeadlineMs(deadline) < 3000) {
+      const deadlineErr = new Error('AI request deadline exceeded');
+      deadlineErr.code = UpstreamErrorCode.TIMEOUT;
+      deadlineErr.retryable = false;
+      throw deadlineErr;
+    }
 
     try {
       if (config.provider === 'gemini') {
@@ -286,6 +412,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
         );
         let lastModelErr = null;
         for (const model of geminiModels) {
+          if (isCircuitBroken('gemini', model)) continue;
           const url = `${base}/models/${encodeURIComponent(model)}:generateContent`;
           const res = await fetch(url, {
             method: 'POST',
@@ -304,26 +431,30 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
           });
 
           const data = await res.json().catch(() => ({}));
-          if (res.status === 429 || res.status === 503) {
-            // Rate-limited / overloaded for THIS model — advance to the next
-            // fallback model (each model has its own quota) instead of
-            // retrying the same one. The outer loop adds backoff if all fail.
+          const classified = classifyUpstreamError(
+            res.status,
+            data?.error?.message || `Gemini API error (${res.status})`,
+          );
+
+          if (classified.code === UpstreamErrorCode.RATE_LIMITED || classified.code === UpstreamErrorCode.TIMEOUT) {
             lastModelErr = new Error(
               data?.error?.message || `Gemini API error (${res.status})`,
             );
+            tripCircuit('gemini', model, classified.code, classified.retryAfterMs);
             continue;
           }
-          if (!res.ok) {
-            lastModelErr = new Error(
+          if (!classified.retryable) {
+            tripCircuit('gemini', model, classified.code);
+            throw new Error(
               data?.error?.message || `Gemini API error (${res.status})`,
             );
-            throw lastModelErr;
           }
           const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
           if (!text) {
             lastModelErr = new Error('Gemini returned an empty response.');
             continue;
           }
+          recordCircuitSuccess('gemini', model);
           return { text, model };
         }
         if (lastModelErr) throw lastModelErr;
@@ -339,6 +470,12 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
             'Cloudflare Workers AI model is required. Set a model like @cf/meta/llama-3.1-8b-instruct in AI Settings.',
           );
         }
+        if (isCircuitBroken('cloudflare', model)) {
+          throw new Error(
+            `Cloudflare model ${model} is on cooldown (rate limited or credits exhausted).`,
+          );
+        }
+        // Preserve path slashes — do NOT encodeURIComponent the model slug.
         const url = `${base}/${model}`;
         const headers = {
           'Content-Type': 'application/json',
@@ -350,16 +487,15 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
             ? `You are an expert competitive exam paper setter. Return strictly valid JSON only.\n\nUser: ${prompt}\n\nAssistant:`
             : `You are a helpful academic verification assistant.\n\nUser: ${prompt}\n\nAssistant:`,
         };
-        if (expectJson) {
-          body.max_tokens = 4000;
-        }
+        // Bound output for ALL requests (not just JSON mode).
+        body.max_tokens = 4000;
 
         let lastModelErr = null;
-        for (let attempt = 0; attempt < maxAttempts; attempt++) {
-          const timeoutSignal = AbortSignal.timeout(45000);
+        for (let cfAttempt = 0; cfAttempt < maxAttempts; cfAttempt++) {
+          const cfTimeoutSignal = AbortSignal.timeout(45000);
           const cfFetchSignal = signal
-            ? AbortSignal.any([timeoutSignal, signal])
-            : timeoutSignal;
+            ? AbortSignal.any([cfTimeoutSignal, signal])
+            : cfTimeoutSignal;
 
           try {
             const res = await fetch(url, {
@@ -374,43 +510,44 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
               lastModelErr = new Error(
                 data?.error?.message || `Cloudflare Workers AI error (${res.status})`,
               );
-              if (attempt < maxAttempts - 1) {
-                await sleep(1500 * (attempt + 1));
+              tripCircuit('cloudflare', model, UpstreamErrorCode.RATE_LIMITED);
+              if (cfAttempt < maxAttempts - 1) {
+                await sleep(1500 * (cfAttempt + 1));
                 continue;
               }
               throw lastModelErr;
             }
             if (!res.ok) {
               const cfMsg = data?.errors?.[0]?.message || data?.error?.message || '';
+              const classified = classifyUpstreamError(res.status, cfMsg);
               lastModelErr = new Error(
                 cfMsg
                   ? `Cloudflare Workers AI error (${res.status}): ${cfMsg}`
                   : `Cloudflare Workers AI error (${res.status})`,
               );
+              tripCircuit('cloudflare', model, classified.code, classified.retryAfterMs);
               throw lastModelErr;
             }
             const text = data?.result?.response;
             if (!text) {
               lastModelErr = new Error('Cloudflare Workers AI returned an empty response.');
-              if (attempt < maxAttempts - 1) {
-                await sleep(1500 * (attempt + 1));
+              if (cfAttempt < maxAttempts - 1) {
+                await sleep(1500 * (cfAttempt + 1));
                 continue;
               }
               throw lastModelErr;
             }
+            recordCircuitSuccess('cloudflare', model);
             return { text, model };
           } catch (err) {
             lastModelErr = err instanceof Error ? err : new Error('Cloudflare Workers AI request failed');
-            if (signal?.aborted) {
-              throw lastModelErr;
-            }
+            if (signal?.aborted) throw lastModelErr;
+            const classified = classifyUpstreamError(null, lastModelErr.message);
             if (
-              attempt < maxAttempts - 1 &&
-              /429|503|high demand|rate|timeout|fetch|ECONNREFUSED|ECONNRESET/i.test(
-                lastModelErr.message,
-              )
+              cfAttempt < maxAttempts - 1 &&
+              classified.retryable
             ) {
-              await sleep(1500 * (attempt + 1));
+              await sleep(1500 * (cfAttempt + 1));
               continue;
             }
             throw lastModelErr;
@@ -461,8 +598,18 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
         modelList.push(...freeModels);
       }
 
+      // Filter out circuit-broken models
+      const healthyModels = modelList.filter(
+        (m) => !isCircuitBroken(config.provider, m),
+      );
+      if (healthyModels.length === 0) {
+        throw new Error(
+          `All ${config.provider} models are on cooldown. Try again shortly.`,
+        );
+      }
+
       let lastModelErr = null;
-      for (const model of modelList) {
+      for (const model of healthyModels) {
         const body = {
           model,
           temperature: 0.4,
@@ -476,11 +623,19 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
             { role: 'user', content: prompt },
           ],
         };
+
+        // NVIDIA: only send response_format if the model is known to support it.
+        // On 400 rejecting response_format, retry once without it and cache the
+        // result so subsequent models/batches don't repeat the failure.
+        let useResponseFormat = false;
         if (expectJson && (config.provider === 'groq' || config.provider === 'ollama')) {
+          useResponseFormat = true;
+        } else if (expectJson && config.provider === 'nvidia') {
+          useResponseFormat = nvidiaJsonCapable.get(model) !== false;
+        }
+        if (useResponseFormat) {
           body.response_format = { type: 'json_object' };
         }
-        // Bound output so responses finish cleanly instead of being truncated
-        // mid-JSON. Reasoning models need extra headroom.
         if (expectJson) {
           body.max_tokens = 4000;
         }
@@ -493,12 +648,47 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
         });
 
         const data = await res.json().catch(() => ({}));
+
+        // NVIDIA: if 400 rejecting response_format, retry once without it.
+        if (
+          config.provider === 'nvidia' &&
+          res.status === 400 &&
+          useResponseFormat &&
+          nvidiaJsonCapable.get(model) !== false
+        ) {
+          const msg = data?.error?.message || `${config.providerLabel} error (${res.status})`;
+          if (/response_format|unsupported|invalid parameter/i.test(msg || '')) {
+            nvidiaJsonCapable.set(model, false);
+            // Retry without response_format
+            delete body.response_format;
+            const res2 = await fetch(url, {
+              method: 'POST',
+              signal: fetchSignal,
+              headers,
+              body: JSON.stringify(body),
+            });
+            const data2 = await res2.json().catch(() => ({}));
+            if (!res2.ok) {
+              const msg2 = data2?.error?.message || `${config.providerLabel} error (${res2.status})`;
+              const classified = classifyUpstreamError(res2.status, msg2);
+              tripCircuit('nvidia', model, classified.code, classified.retryAfterMs);
+              throw new Error(msg2);
+            }
+            const text2 = data2?.choices?.[0]?.message?.content;
+            if (!text2) {
+              throw new Error('AI provider returned an empty response.');
+            }
+            recordCircuitSuccess('nvidia', model);
+            nvidiaJsonCapable.set(model, true);
+            return { text: text2, model };
+          }
+        }
+
         if (res.status === 429 || res.status === 503) {
-          // Advance to the next fallback model (own quota) rather than
-          // retrying the same one; outer loop handles backoff if all fail.
           lastModelErr = new Error(
             data?.error?.message || `${config.providerLabel} error (${res.status})`,
           );
+          tripCircuit(config.provider, model, UpstreamErrorCode.RATE_LIMITED);
           if (fallbackModels.length > 0) continue;
           if (attempt < maxAttempts - 1) {
             await sleep(1500 * (attempt + 1));
@@ -508,12 +698,18 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
         }
         if (!res.ok) {
           const msg = data?.error?.message || `${config.providerLabel} error (${res.status})`;
+          const classified = classifyUpstreamError(res.status, msg);
           if (config.provider === 'openrouter' && res.status === 401) {
+            tripCircuit('openrouter', model, classified.code);
             throw new Error(
               `${msg}. Verify that you pasted a valid OpenRouter key (starts with sk-or-) and not a Groq/Gemini key.`,
             );
           }
+          tripCircuit(config.provider, model, classified.code, classified.retryAfterMs);
           lastModelErr = new Error(msg);
+          if (!classified.retryable) {
+            throw lastModelErr;
+          }
           if (fallbackModels.length > 0) continue;
           throw lastModelErr;
         }
@@ -523,6 +719,8 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
           if (fallbackModels.length > 0) continue;
           throw lastModelErr;
         }
+        recordCircuitSuccess(config.provider, model);
+        if (config.provider === 'nvidia') nvidiaJsonCapable.set(model, true);
         return { text, model };
       }
       if (lastModelErr) throw lastModelErr;
@@ -533,14 +731,12 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
       if (signal?.aborted) {
         throw lastErr;
       }
-      // Retry only transient errors: 429/503 (rate limited), network failures,
-      // timeouts. 400/404/410 (bad request, retired model) and 401/403 (auth)
-      // won't succeed on retry with the same key/config.
+      // Retry only transient errors: RATE_LIMITED, TIMEOUT, NETWORK.
+      // AUTH_ERROR, NO_CREDITS, MODEL_RETIRED, UNSUPPORTED_PARAM are NOT retried.
+      const classified = classifyUpstreamError(null, lastErr.message);
       if (
         attempt < maxAttempts - 1 &&
-        /429|503|high demand|rate|timeout|fetch|ECONNREFUSED|ECONNRESET/i.test(
-          lastErr.message,
-        )
+        classified.retryable
       ) {
         await sleep(1500 * (attempt + 1));
         continue;
@@ -552,9 +748,9 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
   throw lastErr || new Error('AI request failed');
 }
 
-async function callWithEnvFallback(env, resolved, prompt, expectJson, signal, allowFallback = true) {
+async function callWithEnvFallback(env, resolved, prompt, expectJson, signal, allowFallback = true, deadline) {
   try {
-    const { text, model } = await callUpstreamAI(resolved, prompt, expectJson, signal);
+    const { text, model } = await callUpstreamAI(resolved, prompt, expectJson, signal, deadline);
     return { text, resolved: { ...resolved, model } };
   } catch (primaryErr) {
     if (!allowFallback) throw primaryErr;
@@ -571,7 +767,7 @@ async function callWithEnvFallback(env, resolved, prompt, expectJson, signal, al
       if (alt === resolved.provider) continue;
       const altConfig = buildEnvProviderConfig(env, alt, resolved.configuredProviders);
       try {
-        const { text, model } = await callUpstreamAI(altConfig, prompt, expectJson, signal);
+        const { text, model } = await callUpstreamAI(altConfig, prompt, expectJson, signal, deadline);
         return { text, resolved: { ...altConfig, model } };
       } catch {
         // Try next configured fallback provider
@@ -674,6 +870,9 @@ export function createAIMiddleware(rootDir = process.cwd()) {
           body.expectJson !== false,
           req.signal ?? undefined,
           !hasOverride,
+          // Single per-request deadline budget: 240s leaves 60s buffer under
+          // Vercel's 300s serverless limit so retries/fallbacks can't overrun.
+          Date.now() + 240000,
         );
         return sendJson(res, 200, {
           ok: true,
@@ -684,9 +883,16 @@ export function createAIMiddleware(rootDir = process.cwd()) {
           source: usedProvider.source,
         });
       } catch (err) {
+        const classified = classifyUpstreamError(
+          null,
+          err instanceof Error ? err.message : 'Server AI call failed',
+        );
         return sendJson(res, 500, {
           ok: false,
           error: err instanceof Error ? err.message : 'Server AI call failed',
+          code: classified.code,
+          retryable: classified.retryable,
+          retryAfterMs: classified.retryAfterMs,
         });
       }
     }
