@@ -52,10 +52,10 @@ const GEMINI_MODEL_FALLBACKS = [
 
 // NVIDIA NIM models tried in order when the primary model is empty, retired
 // (410) or rate-limited. Same API key; NVIDIA retires model IDs frequently.
-// Ordered light/fast first, then the heavier 550B as a last resort.
+// Ordered light/fast first. nvidia/nemotron-3-ultra-550b-a55b is retired
+// (410) — do not list here.
 const NVIDIA_MODEL_FALLBACKS = [
   'nvidia/nemotron-3.5-lightning-30b-a3b',
-  'nvidia/nemotron-3-ultra-550b-a55b',
 ];
 
 /**
@@ -476,7 +476,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal) {
             { role: 'user', content: prompt },
           ],
         };
-        if (expectJson && (config.provider === 'groq' || config.provider === 'ollama' || config.provider === 'nvidia')) {
+        if (expectJson && (config.provider === 'groq' || config.provider === 'ollama')) {
           body.response_format = { type: 'json_object' };
         }
         // Bound output so responses finish cleanly instead of being truncated
