@@ -318,14 +318,26 @@ export function classifyUpstreamError(status, message) {
 }
 
 /**
- * In-memory circuit breaker: (provider, model) -> { cooldownUntilMs, failures }.
- * Put providers on cooldown after rate-limit or credit errors so subsequent
- * batches skip dead providers immediately instead of burning attempts.
+ * In-memory circuit breaker: (provider, model, keyHash) -> { cooldownUntilMs, failures }.
+ * Keyed by provider+model+keyHash so a fresh API key clears stale cooldowns
+ * (e.g. after pasting a new key in AI Settings).
  */
 const circuitBreaker = new Map();
 
-function isCircuitBroken(provider, model) {
-  const key = `${provider}:${model}`;
+function shortHash(str) {
+  let h = 0;
+  for (let i = 0; i < str.length; i++) {
+    h = ((h << 5) - h + str.charCodeAt(i)) | 0;
+  }
+  return Math.abs(h).toString(36).slice(0, 6);
+}
+
+function circuitKey(provider, model, apiKey) {
+  return `${provider}:${model}:${shortHash(apiKey || '')}`;
+}
+
+function isCircuitBroken(provider, model, apiKey) {
+  const key = circuitKey(provider, model, apiKey);
   const entry = circuitBreaker.get(key);
   if (!entry) return false;
   if (Date.now() > entry.cooldownUntilMs) {
@@ -338,10 +350,11 @@ function isCircuitBroken(provider, model) {
 function tripCircuit(
   provider,
   model,
+  apiKey,
   code,
   retryAfterMs,
 ) {
-  const key = `${provider}:${model}`;
+  const key = circuitKey(provider, model, apiKey);
   const entry = circuitBreaker.get(key) || { cooldownUntilMs: 0, failures: 0 };
   entry.failures += 1;
 
@@ -360,7 +373,7 @@ function tripCircuit(
   circuitBreaker.set(key, entry);
 }
 
-function recordCircuitSuccess(provider, model) {
+function recordCircuitSuccess(provider, model, _apiKey) {
   const key = `${provider}:${model}`;
   circuitBreaker.delete(key);
 }
@@ -412,7 +425,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
         );
         let lastModelErr = null;
         for (const model of geminiModels) {
-          if (isCircuitBroken('gemini', model)) continue;
+          if (isCircuitBroken('gemini', model, config.apiKey)) continue;
           const url = `${base}/models/${encodeURIComponent(model)}:generateContent`;
           const res = await fetch(url, {
             method: 'POST',
@@ -440,11 +453,11 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             lastModelErr = new Error(
               data?.error?.message || `Gemini API error (${res.status})`,
             );
-            tripCircuit('gemini', model, classified.code, classified.retryAfterMs);
+            tripCircuit('gemini', model, config.apiKey, classified.code, classified.retryAfterMs);
             continue;
           }
           if (!classified.retryable) {
-            tripCircuit('gemini', model, classified.code);
+            tripCircuit('gemini', model, config.apiKey, classified.code);
             throw new Error(
               data?.error?.message || `Gemini API error (${res.status})`,
             );
@@ -454,7 +467,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             lastModelErr = new Error('Gemini returned an empty response.');
             continue;
           }
-          recordCircuitSuccess('gemini', model);
+          recordCircuitSuccess('gemini', model, config.apiKey);
           return { text, model };
         }
         if (lastModelErr) throw lastModelErr;
@@ -470,7 +483,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             'Cloudflare Workers AI model is required. Set a model like @cf/meta/llama-3.1-8b-instruct in AI Settings.',
           );
         }
-        if (isCircuitBroken('cloudflare', model)) {
+        if (isCircuitBroken('cloudflare', model, config.apiKey)) {
           throw new Error(
             `Cloudflare model ${model} is on cooldown (rate limited or credits exhausted).`,
           );
@@ -510,7 +523,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
               lastModelErr = new Error(
                 data?.error?.message || `Cloudflare Workers AI error (${res.status})`,
               );
-              tripCircuit('cloudflare', model, UpstreamErrorCode.RATE_LIMITED);
+              tripCircuit('cloudflare', model, config.apiKey, UpstreamErrorCode.RATE_LIMITED);
               if (cfAttempt < maxAttempts - 1) {
                 await sleep(1500 * (cfAttempt + 1));
                 continue;
@@ -525,7 +538,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
                   ? `Cloudflare Workers AI error (${res.status}): ${cfMsg}`
                   : `Cloudflare Workers AI error (${res.status})`,
               );
-              tripCircuit('cloudflare', model, classified.code, classified.retryAfterMs);
+              tripCircuit('cloudflare', model, config.apiKey, classified.code, classified.retryAfterMs);
               throw lastModelErr;
             }
             const text = data?.result?.response;
@@ -537,7 +550,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
               }
               throw lastModelErr;
             }
-            recordCircuitSuccess('cloudflare', model);
+            recordCircuitSuccess('cloudflare', model, config.apiKey);
             return { text, model };
           } catch (err) {
             lastModelErr = err instanceof Error ? err : new Error('Cloudflare Workers AI request failed');
@@ -600,7 +613,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
 
       // Filter out circuit-broken models
       const healthyModels = modelList.filter(
-        (m) => !isCircuitBroken(config.provider, m),
+        (m) => !isCircuitBroken(config.provider, m, config.apiKey),
       );
       if (healthyModels.length === 0) {
         throw new Error(
@@ -671,14 +684,14 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             if (!res2.ok) {
               const msg2 = data2?.error?.message || `${config.providerLabel} error (${res2.status})`;
               const classified = classifyUpstreamError(res2.status, msg2);
-              tripCircuit('nvidia', model, classified.code, classified.retryAfterMs);
+              tripCircuit('nvidia', model, config.apiKey, classified.code, classified.retryAfterMs);
               throw new Error(msg2);
             }
             const text2 = data2?.choices?.[0]?.message?.content;
             if (!text2) {
               throw new Error('AI provider returned an empty response.');
             }
-            recordCircuitSuccess('nvidia', model);
+            recordCircuitSuccess('nvidia', model, config.apiKey);
             nvidiaJsonCapable.set(model, true);
             return { text: text2, model };
           }
@@ -688,7 +701,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
           lastModelErr = new Error(
             data?.error?.message || `${config.providerLabel} error (${res.status})`,
           );
-          tripCircuit(config.provider, model, UpstreamErrorCode.RATE_LIMITED);
+          tripCircuit(config.provider, model, config.apiKey, UpstreamErrorCode.RATE_LIMITED);
           if (fallbackModels.length > 0) continue;
           if (attempt < maxAttempts - 1) {
             await sleep(1500 * (attempt + 1));
@@ -700,12 +713,12 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
           const msg = data?.error?.message || `${config.providerLabel} error (${res.status})`;
           const classified = classifyUpstreamError(res.status, msg);
           if (config.provider === 'openrouter' && res.status === 401) {
-            tripCircuit('openrouter', model, classified.code);
+            tripCircuit('openrouter', model, config.apiKey, classified.code);
             throw new Error(
               `${msg}. Verify that you pasted a valid OpenRouter key (starts with sk-or-) and not a Groq/Gemini key.`,
             );
           }
-          tripCircuit(config.provider, model, classified.code, classified.retryAfterMs);
+          tripCircuit(config.provider, model, config.apiKey, classified.code, classified.retryAfterMs);
           lastModelErr = new Error(msg);
           if (!classified.retryable) {
             throw lastModelErr;
@@ -719,7 +732,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
           if (fallbackModels.length > 0) continue;
           throw lastModelErr;
         }
-        recordCircuitSuccess(config.provider, model);
+        recordCircuitSuccess(config.provider, model, config.apiKey);
         if (config.provider === 'nvidia') nvidiaJsonCapable.set(model, true);
         return { text, model };
       }
