@@ -5,7 +5,7 @@
   "framework": "vite",
   "rewrites": [
     {
-      "source": "/((?!api/|.*\\.(svg|png|ico|jpg|jpeg|css|js|woff|woff2|webmanifest)).*)",
+      "source": "/(.*)",
       "destination": "/index.html"
     }
   ],
