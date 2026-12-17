@@ -23,6 +23,7 @@ const PROVIDER_ORDER: AIProviderId[] = [
   'nvidia',
   'ollama',
   'custom',
+  'cloudflare',
 ];
 
 function detectKeyProvider(apiKey: string): AIProviderId | null {

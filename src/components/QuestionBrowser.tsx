@@ -159,6 +159,11 @@ export function QuestionBrowser({ tests }: QuestionBrowserProps) {
               {sec.questions.length} Qs
             </span>
           </h2>
+          {sec.syllabus && (
+            <p className="mb-4 text-xs text-slate-500 italic">
+              Syllabus: {sec.syllabus}
+            </p>
+          )}
 
           <div className="space-y-5">
             {sec.questions.map((q, idx) => {

@@ -98,6 +98,7 @@ export interface TestSectionData {
   blueprintSectionId: string;
   name: string;
   timeLimitMinutes: number;
+  syllabus?: string;
   /** All generated questions (target + overage). The Question Browser shows these. */
   questions: TestQuestion[];
   /**

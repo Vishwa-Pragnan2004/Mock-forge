@@ -1641,6 +1641,7 @@ export async function generateTestWithAI(
       blueprintSectionId: bpSection.id,
       name: bpSection.name,
       timeLimitMinutes: bpSection.timeLimitMinutes,
+      syllabus: bpSection.syllabus,
       questions: collected,
       testQuestionIds,
     });

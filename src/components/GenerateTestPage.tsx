@@ -94,29 +94,13 @@ export function GenerateTestPage({
   const totalQuestions = getBlueprintTotalQuestions(blueprint);
   const maxMarks = getBlueprintMaxMarks(blueprint);
 
-  // Providers actually available for question generation (env-configured on the
-  // server + any client-configured in Settings).
-  const availableProviders = (() => {
-    const ids: AIProviderId[] = [];
-    const seen = new Set<string>();
-    const push = (id: AIProviderId) => {
-      if (seen.has(id)) return;
-      seen.add(id);
-      ids.push(id);
-    };
-    (serverHealth?.configuredProviders ?? []).forEach((p) =>
-      push(p as AIProviderId),
-    );
-    (Object.keys(aiSettings.providers) as AIProviderId[]).forEach((id) => {
-      const meta = AI_PROVIDER_META[id];
-      const cfg = aiSettings.providers[id];
-      const configured = meta.needsKey
-        ? Boolean(cfg.apiKey.trim())
-        : id === aiSettings.activeProvider;
-      if (configured) push(id);
-    });
-    return ids;
-  })();
+  // All providers from AI_PROVIDER_META are shown as UI options. Whether a
+  // provider actually has a valid key is validated at generation time
+  // (server .env via useEnvKey, or browser-entered API key). This way users
+  // can select any provider even if they haven't entered a key yet.
+  const availableProviders: AIProviderId[] = Object.keys(
+    AI_PROVIDER_META,
+  ) as AIProviderId[];
 
   const toggleProvider = (id: AIProviderId) => {
     setSelectedProviders((prev) =>
