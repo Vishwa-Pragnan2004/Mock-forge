@@ -809,6 +809,13 @@ async function callWithEnvFallback(env, resolved, prompt, expectJson, signal, al
 }
 
 function readJsonBody(req) {
+  // Vercel serverless pre-parses JSON bodies into req.body; Node/http does not.
+  // Handle both so the promise resolves in either environment.
+  if (req.body !== undefined) {
+    return Promise.resolve(
+      typeof req.body === 'string' ? JSON.parse(req.body) : req.body,
+    );
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;

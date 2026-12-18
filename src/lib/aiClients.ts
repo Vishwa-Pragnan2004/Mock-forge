@@ -299,6 +299,8 @@ interface FailoverGenOptions {
   signal?: AbortSignal;
   onActivity?: (activity: GenerationActivity) => void;
   onPrompt?: (provider: AIProviderId, model: string, prompt: string) => void;
+  /** Per-run activity store so concurrent generation runs don't clobber each other. */
+  activityStore: Map<AIProviderId, ProviderActivityEntry>;
 }
 
 /**
@@ -339,7 +341,7 @@ async function generateWithFailover<T>(
           status: 'failed',
           produced: 0,
           note: 'Provider on cooldown (rate-limited or out of credits).',
-        });
+        }, opts.activityStore);
       }
     }
     throw new Error('All AI providers are on cooldown. Try again shortly.');
@@ -347,7 +349,7 @@ async function generateWithFailover<T>(
 
   // Pre-seed activity rows for healthy providers only
   for (const candidate of healthyCandidates) {
-    ensureActivity(opts.onActivity, candidate.id, candidate.model);
+    ensureActivity(opts.onActivity, candidate.id, candidate.model, opts.activityStore);
   }
 
   const warnings: string[] = [];
@@ -368,7 +370,7 @@ async function generateWithFailover<T>(
         const parsed = parse(reply.text);
         recordActivity(opts.onActivity, candidate.id, candidate.model, {
           status: 'success', produced: 0,
-        });
+        }, opts.activityStore);
         return {
           items: parsed.items.map((item) => ({
             item, provider: reply.provider, model: reply.model,
@@ -384,7 +386,7 @@ async function generateWithFailover<T>(
       const msg = err instanceof Error ? err.message : 'AI request failed';
       recordActivity(opts.onActivity, candidate.id, candidate.model, {
         status: 'failed', produced: 0, note: msg,
-      });
+      }, opts.activityStore);
       return null;
     }
   };
@@ -584,14 +586,14 @@ async function generateForProvider(
       recordActivity(opts.onActivity, reply.provider, reply.model, {
         status: 'success',
         produced: 0,
-      });
+      }, opts.activityStore);
       const parsed = parseAIQuestionsResponse(reply.text, scaledSection, targetSectionId);
       const tagged = parsed.questions.map((q) => ({
         ...q,
         sourceProvider: reply.provider,
         sourceModel: reply.model,
       }));
-      creditQuestions(opts.onActivity, reply.provider, reply.model, tagged.length);
+      creditQuestions(opts.onActivity, reply.provider, reply.model, tagged.length, opts.activityStore);
       collected.push(...tagged);
     } catch (err) {
       if (opts.signal?.aborted) {
@@ -601,7 +603,7 @@ async function generateForProvider(
         status: 'failed',
         produced: 0,
         note: err instanceof Error ? err.message : 'AI request failed',
-      });
+      }, opts.activityStore);
     }
   }
 
@@ -640,12 +642,12 @@ async function generateForProvider(
       recordActivity(opts.onActivity, reply.provider, reply.model, {
         status: 'success',
         produced: 0,
-      });
+      }, opts.activityStore);
       const parsed = parseAIQuestionsResponse(reply.text, { ...scaledSection, questionMix: topUpMix }, targetSectionId);
       const fresh = parsed.questions
         .filter((q) => !existingStems.has(q.prompt.slice(0, 90)))
         .map((q) => ({ ...q, sourceProvider: reply.provider, sourceModel: reply.model }));
-      creditQuestions(opts.onActivity, reply.provider, reply.model, fresh.length);
+      creditQuestions(opts.onActivity, reply.provider, reply.model, fresh.length, opts.activityStore);
       collected.push(...fresh);
     } catch (err) {
       if (opts.signal?.aborted) {
@@ -655,7 +657,7 @@ async function generateForProvider(
         status: 'failed',
         produced: 0,
         note: err instanceof Error ? err.message : 'AI request failed',
-      });
+      }, opts.activityStore);
       break;
     }
 
@@ -690,7 +692,7 @@ async function generateSectionWithSplit(
           status: 'failed',
           produced: 0,
           note: 'Provider on cooldown (rate-limited or out of credits).',
-        });
+        }, opts.activityStore);
       }
     }
     return [];
@@ -713,7 +715,7 @@ async function generateSectionWithSplit(
   );
 
   for (const c of healthyCandidates) {
-    ensureActivity(opts.onActivity, c.id, c.model);
+    ensureActivity(opts.onActivity, c.id, c.model, opts.activityStore);
   }
 
   const perProviderResults = await Promise.all(
@@ -754,6 +756,7 @@ function ensureActivity(
   emit: ((activity: GenerationActivity) => void) | undefined,
   provider: AIProviderId,
   model: string,
+  activityStore: Map<AIProviderId, ProviderActivityEntry>,
 ): void {
   if (!emit) return;
   if (!activityStore.has(provider)) {
@@ -783,6 +786,7 @@ function recordActivity(
     produced: number;
     note?: string;
   },
+  activityStore: Map<AIProviderId, ProviderActivityEntry>,
 ): void {
   if (!emit) return;
   const existing = activityStore.get(provider);
@@ -808,16 +812,6 @@ function recordActivity(
   }
   activityStore.set(provider, entry);
   emit(Array.from(activityStore.values()));
-}
-
-/**
- * Per-run mutable store backing recordActivity. Reset at the start of each
- * generation run via resetActivity().
- */
-const activityStore = new Map<AIProviderId, ProviderActivityEntry>();
-
-function resetActivity(): void {
-  activityStore.clear();
 }
 
 /**
@@ -929,6 +923,7 @@ function creditQuestions(
   provider: AIProviderId,
   model: string,
   count: number,
+  activityStore: Map<AIProviderId, ProviderActivityEntry>,
 ): void {
   if (!emit || count <= 0) return;
   const existing = activityStore.get(provider);
@@ -1207,13 +1202,14 @@ export async function topUpTestQuestions(
 ): Promise<{ test: GeneratedTest; warnings: string[] }> {
   const warnings: string[] = [];
   let changed = false;
-  resetActivity();
+  const activityStore = new Map<AIProviderId, ProviderActivityEntry>();
   const candidates = buildProviderCandidates(settings, options?.serverHealth);
   const failoverOpts: FailoverGenOptions = {
     settings,
     serverHealth: options?.serverHealth,
     signal: options?.signal,
     onActivity: options?.onActivity,
+    activityStore,
   };
   const sections = await Promise.all(
     test.sections.map(async (sec) => {
@@ -1279,7 +1275,7 @@ export async function topUpTestQuestions(
             });
           }
           for (const [pid, info] of perProvider) {
-            creditQuestions(options?.onActivity, pid, info.model, info.count);
+            creditQuestions(options?.onActivity, pid, info.model, info.count, activityStore);
           }
           collected = collected.concat(fresh);
           warnings.push(
@@ -1346,7 +1342,7 @@ export async function generateTestWithAI(
     options?.serverHealth?.model ??
     settings.providers[settings.activeProvider].model;
 
-  resetActivity();
+  const activityStore = new Map<AIProviderId, ProviderActivityEntry>();
   const allCandidates = buildProviderCandidates(settings, options?.serverHealth);
   // Filter to the user's chosen providers for question generation (syllabus
   // split then divides automatically across whatever remains).
@@ -1366,6 +1362,7 @@ export async function generateTestWithAI(
     signal: options?.signal,
     onActivity: options?.onActivity,
     onPrompt: options?.onPrompt,
+    activityStore,
   };
 
   for (let i = 0; i < blueprint.sections.length; i++) {
@@ -1500,7 +1497,7 @@ export async function generateTestWithAI(
           });
         }
         for (const [pid, info] of perProvider) {
-          creditQuestions(options?.onActivity, pid, info.model, info.count);
+          creditQuestions(options?.onActivity, pid, info.model, info.count, activityStore);
           usedProvider = pid;
           usedModel = info.model;
         }
@@ -1576,7 +1573,7 @@ export async function generateTestWithAI(
           });
         }
         for (const [pid, info] of perProvider) {
-          creditQuestions(options?.onActivity, pid, info.model, info.count);
+          creditQuestions(options?.onActivity, pid, info.model, info.count, activityStore);
           usedProvider = pid;
           usedModel = info.model;
         }
