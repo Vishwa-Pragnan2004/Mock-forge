@@ -374,8 +374,8 @@ function tripCircuit(
   circuitBreaker.set(key, entry);
 }
 
-function recordCircuitSuccess(provider, model, _apiKey) {
-  const key = `${provider}:${model}`;
+function recordCircuitSuccess(provider, model, apiKey) {
+  const key = `${provider}:${model}:${shortHash(apiKey || '')}`;
   circuitBreaker.delete(key);
 }
 
@@ -577,7 +577,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
       const headers = { 'Content-Type': 'application/json' };
       if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
       if (config.provider === 'openrouter') {
-        headers['HTTP-Referer'] = 'http://localhost:5173';
+        headers['HTTP-Referer'] = new URL(config.baseUrl || 'http://localhost:5173').origin;
         headers['X-Title'] = 'MockForge Exam Studio';
       }
 
