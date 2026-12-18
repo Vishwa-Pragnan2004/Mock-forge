@@ -857,6 +857,10 @@ export function createAIMiddleware(rootDir = process.cwd()) {
         GROQ_API_KEY: Boolean(env.GROQ_API_KEY?.trim()),
         OPENROUTER_API_KEY: Boolean(env.OPENROUTER_API_KEY?.trim()),
         NVIDIA_API_KEY: Boolean(env.NVIDIA_API_KEY?.trim()),
+        CLOUDFLARE_API_TOKEN: Boolean(
+          (env.CLOUDFLARE_API_TOKEN || env.CLOUDFLARE_API_KEY)?.trim(),
+        ),
+        CLOUDFLARE_ACCOUNT_ID: Boolean(env.CLOUDFLARE_ACCOUNT_ID?.trim()),
       };
       return sendJson(res, 200, {
         ready: resolved.ready,
