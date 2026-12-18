@@ -356,7 +356,11 @@ async function generateWithFailover<T>(
 
   // Helper: run a single provider call with concurrency limiting + circuit break
   const runOne = async (candidate: ProviderCandidate): Promise<
-    | { items: Array<{ item: T; provider: AIProviderId; model: string }>; warnings: string[] }
+    | {
+        items: Array<{ item: T; provider: AIProviderId; model: string }>;
+        warnings: string[];
+      }
+    | { error: ServerAIError; provider: AIProviderId; model: string }
     | null
   > => {
     if (opts.signal?.aborted) throw new Error('Generation cancelled.');
@@ -387,6 +391,9 @@ async function generateWithFailover<T>(
       recordActivity(opts.onActivity, candidate.id, candidate.model, {
         status: 'failed', produced: 0, note: msg,
       }, opts.activityStore);
+      if (err instanceof ServerAIErrorImpl) {
+        return { error: err, provider: candidate.id, model: candidate.model };
+      }
       return null;
     }
   };
@@ -402,10 +409,14 @@ async function generateWithFailover<T>(
   let hedgeFired = false;
   let backupPromise:
     | Promise<
-        Array<{
-          items: Array<{ item: T; provider: AIProviderId; model: string }>;
-          warnings: string[];
-        } | null>
+        Array<
+          | {
+              items: Array<{ item: T; provider: AIProviderId; model: string }>;
+              warnings: string[];
+            }
+          | { error: ServerAIError; provider: AIProviderId; model: string }
+          | null
+        >
       >
     | null = null;
 
@@ -421,7 +432,11 @@ async function generateWithFailover<T>(
   clearTimeout(hedgeTimeout);
 
   // If primary succeeded with enough questions, return early
-  if (primaryResult && primaryResult.items.length >= minCount) {
+  if (
+    primaryResult &&
+    'items' in primaryResult &&
+    primaryResult.items.length >= minCount
+  ) {
     return { items: primaryResult.items, warnings: primaryResult.warnings };
   }
 
@@ -431,29 +446,58 @@ async function generateWithFailover<T>(
       healthyCandidates.slice(1).map((c) => runOne(c)),
     );
   }
-  const backupSettled: Array<{
-    items: Array<{ item: T; provider: AIProviderId; model: string }>;
-    warnings: string[];
-  } | null> = await (backupPromise ??
-    Promise.resolve([] as Array<{
-      items: Array<{ item: T; provider: AIProviderId; model: string }>;
-      warnings: string[];
-    } | null>));
+  const backupSettled: Array<
+    | {
+        items: Array<{ item: T; provider: AIProviderId; model: string }>;
+        warnings: string[];
+      }
+    | { error: ServerAIError; provider: AIProviderId; model: string }
+    | null
+  > = await (backupPromise ??
+    Promise.resolve([] as Array<
+      | {
+          items: Array<{ item: T; provider: AIProviderId; model: string }>;
+          warnings: string[];
+        }
+      | { error: ServerAIError; provider: AIProviderId; model: string }
+      | null
+    >));
 
   // Merge results: primary first, then backups round-robin
   const allResults: Array<{
     items: Array<{ item: T; provider: AIProviderId; model: string }>;
     warnings: string[];
   }> = [];
-  if (primaryResult) allResults.push(primaryResult);
+  if (primaryResult && 'items' in primaryResult) allResults.push(primaryResult);
   for (const r of backupSettled) {
-    if (r) {
+    if (r && 'items' in r) {
       allResults.push(r);
       warnings.push(...r.warnings);
     }
   }
 
   if (allResults.length === 0) {
+    // Collect the last server error from any failed provider result so the UI
+    // can show the exact API response when every provider fails.
+    let lastServerError: ServerAIError | null = null;
+    if (primaryResult && !('items' in primaryResult)) {
+      lastServerError = primaryResult.error;
+    }
+    for (const r of backupSettled) {
+      if (r && !('items' in r)) {
+        lastServerError = r.error;
+      }
+    }
+    if (lastServerError) {
+      const err = new ServerAIErrorImpl(
+        lastServerError.message || 'All AI providers failed or returned no questions.',
+      );
+      err.code = lastServerError.code;
+      err.retryable = lastServerError.retryable;
+      err.retryAfterMs = lastServerError.retryAfterMs;
+      err.status = lastServerError.status;
+      throw err;
+    }
     throw new Error('All AI providers failed or returned no questions.');
   }
 
@@ -949,6 +993,28 @@ interface ProxyCompletionResponse {
   provider?: AIProviderId;
   model?: string;
   error?: string;
+  code?: string;
+  retryable?: boolean;
+  retryAfterMs?: number;
+}
+
+/** Error returned by /api/ai-complete with structured server error details. */
+export interface ServerAIError extends Error {
+  code?: string;
+  retryable?: boolean;
+  retryAfterMs?: number;
+  status?: number;
+}
+
+export class ServerAIErrorImpl extends Error implements ServerAIError {
+  code?: string;
+  retryable?: boolean;
+  retryAfterMs?: number;
+  status?: number;
+  constructor(message: string) {
+    super(message);
+    this.name = 'ServerAIError';
+  }
 }
 
 type ProviderOverride = {
@@ -990,7 +1056,14 @@ async function callServerAIRaw(
     data.error = rawText || `AI generation failed (${res.status})`;
   }
   if (!res.ok || !data.ok || !data.text) {
-    throw new Error(data.error || `AI generation failed (${res.status})`);
+    const err = new ServerAIErrorImpl(
+      data.error || `AI generation failed (${res.status})`,
+    );
+    err.code = data.code;
+    err.retryable = data.retryable;
+    err.retryAfterMs = data.retryAfterMs;
+    err.status = res.status;
+    throw err;
   }
 
   return {
@@ -1509,6 +1582,16 @@ export async function generateTestWithAI(
       } catch (err) {
         if (options?.signal?.aborted) {
           throw new Error('Generation cancelled.');
+        }
+        if (err instanceof ServerAIErrorImpl) {
+          const sectionErr = new ServerAIErrorImpl(
+            `Section "${bpSection.name}" failed: ${err.message}`,
+          );
+          sectionErr.code = err.code;
+          sectionErr.retryable = err.retryable;
+          sectionErr.retryAfterMs = err.retryAfterMs;
+          sectionErr.status = err.status;
+          throw sectionErr;
         }
         throw new Error(
           `Section "${bpSection.name}" failed: ${

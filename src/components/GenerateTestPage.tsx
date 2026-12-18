@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   Clock,
@@ -18,9 +19,11 @@ import {
   AI_PROVIDER_META,
   fetchServerAIHealth,
   generateTestWithAI,
+  ServerAIErrorImpl,
   type GenerationActivity,
   type GenerationProgress,
   type PromptLogEntry,
+  type ServerAIError,
   type ServerAIHealth,
 } from '../lib/aiClients';
 import {
@@ -70,7 +73,9 @@ export function GenerateTestPage({
   const [activity, setActivity] = useState<GenerationActivity>([]);
   const [promptLog, setPromptLog] = useState<PromptLogEntry[]>([]);
   const [showPrompt, setShowPrompt] = useState(false);
+  const [showApiError, setShowApiError] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [apiError, setApiError] = useState<ServerAIError | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   // Which providers to use for QUESTION GENERATION. Empty = all configured.
   const [selectedProviders, setSelectedProviders] = useState<AIProviderId[]>([]);
@@ -123,6 +128,8 @@ export function GenerateTestPage({
     abortRef.current = controller;
     setIsGenerating(true);
     setError(null);
+    setApiError(null);
+    setShowApiError(false);
     setWarnings([]);
     setProgress(null);
     setActivity([]);
@@ -151,9 +158,15 @@ export function GenerateTestPage({
       setWarnings(result.warnings);
       onTestReady(result.test, startImmediately);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Could not generate mock test.',
-      );
+      if (err instanceof ServerAIErrorImpl) {
+        setApiError(err);
+        setError(err.message);
+      } else {
+        setApiError(null);
+        setError(
+          err instanceof Error ? err.message : 'Could not generate mock test.',
+        );
+      }
     } finally {
       setIsGenerating(false);
       abortRef.current = null;
@@ -530,6 +543,62 @@ export function GenerateTestPage({
               {warnings.map((w, idx) => (
                 <div key={idx}>• {w}</div>
               ))}
+            </div>
+          )}
+
+          {apiError && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 p-3.5">
+              <button
+                type="button"
+                onClick={() => setShowApiError((s) => !s)}
+                className="flex w-full items-center justify-between gap-2 text-left"
+              >
+                <span className="flex items-center gap-1.5 text-xs font-bold text-rose-800">
+                  <AlertTriangle className="h-4 w-4 text-rose-600" />
+                  Raw API Error Response
+                </span>
+                <span className="text-[11px] font-semibold text-rose-600">
+                  {showApiError ? 'Hide' : 'Show'}
+                </span>
+              </button>
+              {showApiError && (
+                <div className="mt-3 space-y-2">
+                  <div className="text-[11px] font-semibold text-slate-600 mb-1">
+                    Error message
+                  </div>
+                  <pre className="rounded-md bg-rose-900/50 p-2 font-mono text-[10px] text-rose-300 whitespace-pre-wrap border border-rose-200/30">
+                    {apiError.message}
+                  </pre>
+                  {apiError.code && (
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <span className="font-semibold text-slate-600">Code:</span>
+                      <span className="font-mono text-rose-700">{apiError.code}</span>
+                    </div>
+                  )}
+                  {apiError.retryable !== undefined && (
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <span className="font-semibold text-slate-600">Retryable:</span>
+                      <span className={`font-mono ${apiError.retryable ? 'text-emerald-700' : 'text-rose-700'}`}>
+                        {String(apiError.retryable)}
+                      </span>
+                    </div>
+                  )}
+                  {apiError.retryAfterMs && (
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <span className="font-semibold text-slate-600">Retry after:</span>
+                      <span className="font-mono text-rose-700">
+                        {apiError.retryAfterMs} ms
+                      </span>
+                    </div>
+                  )}
+                  {apiError.status && (
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <span className="font-semibold text-slate-600">HTTP status:</span>
+                      <span className="font-mono text-rose-700">{apiError.status}</span>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
