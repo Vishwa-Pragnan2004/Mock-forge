@@ -56,6 +56,7 @@ const GEMINI_MODEL_FALLBACKS = [
 // (2026-12-15). nvidia/nemotron-3-ultra-550b-a55b previously returned 410
 // but now serves OK — keep it in rotation.
 const NVIDIA_MODEL_FALLBACKS = [
+  // Confirmed served on integrate.api.nvidia.com (2026-12-15)
   'nvidia/nemotron-3.5-lightning-30b-a3b',
   'nvidia/nemotron-3.5-super-vl-120b-a12b',
   'nvidia/nemotron-3-ultra-550b-a55b',
