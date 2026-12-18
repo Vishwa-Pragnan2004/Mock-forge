@@ -325,6 +325,11 @@ export function classifyUpstreamError(status, message) {
  */
 const circuitBreaker = new Map();
 
+// NVIDIA response_format capability cache: model -> boolean (supports json_object)
+// Persists across calls so a retired/incompatible model isn't retried with
+// response_format on every request.
+const nvidiaJsonCapable = new Map();
+
 function shortHash(str) {
   let h = 0;
   for (let i = 0; i < str.length; i++) {
@@ -398,16 +403,18 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
   const maxAttempts = 3;
   let lastErr = null;
 
-  // NVIDIA response_format capability cache: model -> boolean (supports json_object)
-  const nvidiaJsonCapable = new Map();
-
-  // Combined abort signal: per-attempt timeout OR caller abort
-  const timeoutSignal = AbortSignal.timeout(45000);
-  const fetchSignal = signal
-    ? AbortSignal.any([timeoutSignal, signal])
-    : timeoutSignal;
-
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    // Per-attempt timeout capped to remaining deadline budget. Creating it
+    // inside the loop prevents an already-aborted signal from poisoning
+    // retries 2 and 3 after the first 45s timeout fires.
+    const attemptTimeoutMs = deadline
+      ? Math.min(45000, Math.max(1000, remainingDeadlineMs(deadline)))
+      : 45000;
+    const timeoutSignal = AbortSignal.timeout(attemptTimeoutMs);
+    const fetchSignal = signal
+      ? AbortSignal.any([timeoutSignal, signal])
+      : timeoutSignal;
+
     // Enforce single per-request deadline budget — stop if < 3s remaining
     if (deadline && remainingDeadlineMs(deadline) < 3000) {
       const deadlineErr = new Error('AI request deadline exceeded');
@@ -445,23 +452,26 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
           });
 
           const data = await res.json().catch(() => ({}));
-          const classified = classifyUpstreamError(
-            res.status,
-            data?.error?.message || `Gemini API error (${res.status})`,
-          );
 
-          if (classified.code === UpstreamErrorCode.RATE_LIMITED || classified.code === UpstreamErrorCode.TIMEOUT) {
-            lastModelErr = new Error(
+          if (!res.ok) {
+            const classified = classifyUpstreamError(
+              res.status,
               data?.error?.message || `Gemini API error (${res.status})`,
             );
-            tripCircuit('gemini', model, config.apiKey, classified.code, classified.retryAfterMs);
-            continue;
-          }
-          if (!classified.retryable) {
-            tripCircuit('gemini', model, config.apiKey, classified.code);
-            throw new Error(
-              data?.error?.message || `Gemini API error (${res.status})`,
-            );
+
+            if (classified.code === UpstreamErrorCode.RATE_LIMITED || classified.code === UpstreamErrorCode.TIMEOUT) {
+              lastModelErr = new Error(
+                data?.error?.message || `Gemini API error (${res.status})`,
+              );
+              tripCircuit('gemini', model, config.apiKey, classified.code, classified.retryAfterMs);
+              continue;
+            }
+            if (!classified.retryable) {
+              tripCircuit('gemini', model, config.apiKey, classified.code);
+              throw new Error(
+                data?.error?.message || `Gemini API error (${res.status})`,
+              );
+            }
           }
           const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
           if (!text) {
@@ -577,7 +587,10 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
       const headers = { 'Content-Type': 'application/json' };
       if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
       if (config.provider === 'openrouter') {
-        headers['HTTP-Referer'] = new URL(config.baseUrl || 'http://localhost:5173').origin;
+        headers['HTTP-Referer'] =
+          process.env.VERCEL_URL
+            ? `https://${process.env.VERCEL_URL}`
+            : 'http://localhost:5173';
         headers['X-Title'] = 'MockForge Exam Studio';
       }
 
@@ -693,7 +706,6 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
               throw new Error('AI provider returned an empty response.');
             }
             recordCircuitSuccess('nvidia', model, config.apiKey);
-            nvidiaJsonCapable.set(model, true);
             return { text: text2, model };
           }
         }
@@ -721,7 +733,12 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
           }
           tripCircuit(config.provider, model, config.apiKey, classified.code, classified.retryAfterMs);
           lastModelErr = new Error(msg);
-          if (!classified.retryable) {
+          // Only AUTH_ERROR and NO_CREDITS abort the fallback loop. MODEL_RETIRED
+          // and UNSUPPORTED_PARAM should try the next configured fallback model.
+          if (
+            classified.code === UpstreamErrorCode.AUTH_ERROR ||
+            classified.code === UpstreamErrorCode.NO_CREDITS
+          ) {
             throw lastModelErr;
           }
           if (fallbackModels.length > 0) continue;
