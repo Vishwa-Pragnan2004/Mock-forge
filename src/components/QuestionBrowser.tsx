@@ -39,6 +39,7 @@ export function QuestionBrowser({ tests }: QuestionBrowserProps) {
     );
     return Array.from(map.entries())
       .map(([pid, count]) => ({
+        id: pid,
         label: AI_PROVIDER_META[pid as keyof typeof AI_PROVIDER_META]?.label ?? pid,
         count,
       }))
@@ -118,7 +119,7 @@ export function QuestionBrowser({ tests }: QuestionBrowserProps) {
         >
           <option value="all">All Providers</option>
           {providerSummary.map((p) => (
-            <option key={p.label} value={p.label}>
+            <option key={p.id} value={p.id}>
               {p.label}
             </option>
           ))}
