@@ -26,6 +26,7 @@ export function QuestionBrowser({ tests }: QuestionBrowserProps) {
   const test = tests.find((t) => t.id === testId);
   const [openPassages, setOpenPassages] = useState<Record<string, boolean>>({});
   const [sectionFilter, setSectionFilter] = useState<string>('all');
+  const [providerFilter, setProviderFilter] = useState<string>('all');
 
   const providerSummary = useMemo(() => {
     if (!test) return [];
@@ -77,6 +78,16 @@ export function QuestionBrowser({ tests }: QuestionBrowserProps) {
       ? test.sections
       : test.sections.filter((s) => s.name === sectionFilter);
 
+  const filteredSections = sectionsToShow.map((sec) => {
+    let questions = sec.questions;
+    if (providerFilter === '__untagged__') {
+      questions = questions.filter((q) => !q.sourceProvider);
+    } else if (providerFilter !== 'all') {
+      questions = questions.filter((q) => q.sourceProvider === providerFilter);
+    }
+    return { ...sec, questions };
+  }).filter((sec) => sec.questions.length > 0);
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -99,6 +110,21 @@ export function QuestionBrowser({ tests }: QuestionBrowserProps) {
               {s.name}
             </option>
           ))}
+        </select>
+        <select
+          value={providerFilter}
+          onChange={(e) => setProviderFilter(e.target.value)}
+          className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700"
+        >
+          <option value="all">All Providers</option>
+          {providerSummary.map((p) => (
+            <option key={p.label} value={p.label}>
+              {p.label}
+            </option>
+          ))}
+          {untagged > 0 && (
+            <option value="__untagged__">Unknown / Legacy</option>
+          )}
         </select>
       </div>
 
@@ -147,7 +173,7 @@ export function QuestionBrowser({ tests }: QuestionBrowserProps) {
       </div>
 
       {/* Questions by section */}
-      {sectionsToShow.map((sec) => (
+      {filteredSections.map((sec) => (
         <div
           key={sec.id}
           className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6"
