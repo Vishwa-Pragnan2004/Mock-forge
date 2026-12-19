@@ -508,11 +508,11 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
 
         const body = {
           prompt: expectJson
-            ? `You are an expert competitive exam paper setter. Return strictly valid JSON only.\n\nUser: ${prompt}\n\nAssistant:`
+            ? `You are an expert competitive exam paper setter. Return strictly valid JSON only. Do not include markdown fences or any text outside the JSON object.\n\nUser: ${prompt}\n\nAssistant:`
             : `You are a helpful academic verification assistant.\n\nUser: ${prompt}\n\nAssistant:`,
+          temperature: 0.4,
+          max_tokens: 4000,
         };
-        // Bound output for ALL requests (not just JSON mode).
-        body.max_tokens = 4000;
 
         let lastModelErr = null;
         for (let cfAttempt = 0; cfAttempt < maxAttempts; cfAttempt++) {
