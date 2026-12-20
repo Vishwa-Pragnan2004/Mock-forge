@@ -84,8 +84,8 @@ export const AI_PROVIDER_META: Record<AIProviderId, ProviderMetadata> = {
     needsKey: true,
     keyUrl: 'https://build.nvidia.com/',
     suggestedModels: [
-      'nvidia/nemotron-3-ultra-550b-a55b',
       'nvidia/nemotron-3.5-lightning-30b-a3b',
+      'nvidia/nemotron-3-ultra-550b-a55b',
     ],
   },
   ollama: {
