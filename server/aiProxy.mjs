@@ -15,7 +15,7 @@ const DEFAULT_MODELS = {
   gemini: 'gemini-3.5-flash',
   groq: 'openai/gpt-oss-120b',
   openrouter: 'openrouter/free',
-  nvidia: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  nvidia: 'nvidia/nemotron-3-ultra-550b-a55b',
   ollama: 'qwen2.5:7b',
   custom: '',
   cloudflare: '@cf/meta/llama-3.1-8b-instruct',
@@ -57,12 +57,13 @@ const GEMINI_MODEL_FALLBACKS = [
 // but now serves OK — keep it in rotation.
 const NVIDIA_MODEL_FALLBACKS = [
   // Confirmed served on integrate.api.nvidia.com (2026-12-15)
-  'nvidia/nemotron-3.5-lightning-30b-a3b',
   'nvidia/nemotron-3.5-super-vl-120b-a12b',
-  'nvidia/nemotron-3-ultra-550b-a55b',
   'moonshotai/kimi-k3.1-pro',
   'mistralai/mistral-large-4-1t-a52b',
   'minimaxai/minimax-m3.1-flash',
+  // nemotron-3.5-lightning-30b-a3b is a reasoning model that burns its
+  // token budget on thinking and returns empty content; keep as last resort.
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
 ];
 
 /**
