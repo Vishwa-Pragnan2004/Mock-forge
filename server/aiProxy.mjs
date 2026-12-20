@@ -644,7 +644,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             {
               role: 'system',
               content: expectJson
-                ? 'You are an expert competitive exam paper setter. Return strictly valid JSON only.'
+                ? 'You are an expert competitive exam paper setter. Return strictly valid JSON only. Do not include markdown fences or any text outside the JSON object.'
                 : 'You are a helpful academic verification assistant.',
             },
             { role: 'user', content: prompt },
@@ -655,7 +655,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
         // On 400 rejecting response_format, retry once without it and cache the
         // result so subsequent models/batches don't repeat the failure.
         let useResponseFormat = false;
-        if (expectJson && (config.provider === 'groq' || config.provider === 'ollama')) {
+        if (expectJson && (config.provider === 'groq' || config.provider === 'ollama' || config.provider === 'openrouter')) {
           useResponseFormat = true;
         } else if (expectJson && config.provider === 'nvidia') {
           useResponseFormat = nvidiaJsonCapable.get(model) !== false;
