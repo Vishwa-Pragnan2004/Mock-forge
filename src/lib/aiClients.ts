@@ -580,10 +580,45 @@ function shuffle<T>(list: T[]): T[] {
   return arr;
 }
 
+/** Providers that cannot handle large per-call batches (reasoning models burn
+ * their token budget on thinking and return empty content). These must be
+ * limited to small batches: max 2 easy questions, max 1 medium/hard question. */
+const LIMITED_BATCH_PROVIDERS: AIProviderId[] = ['nvidia', 'openrouter'];
+
+/** Returns the max questions per API call for a given provider + difficulty mix. */
+function getMaxBatchSize(
+  providerId: AIProviderId,
+  difficultyMix: { easy: number; medium: number; hard: number },
+): number {
+  if (!LIMITED_BATCH_PROVIDERS.includes(providerId)) {
+    return 15;
+  }
+  const dominant =
+    difficultyMix.easy >= difficultyMix.medium &&
+    difficultyMix.easy >= difficultyMix.hard
+      ? 'easy'
+      : difficultyMix.medium >= difficultyMix.hard
+        ? 'medium'
+        : 'hard';
+  return dominant === 'easy' ? 2 : 1;
+}
+
+/** Returns the effective max batch size across all candidates, so no provider
+ * is asked for more questions than it can handle in a single call. */
+function getEffectiveBatchSize(
+  candidates: ProviderCandidate[],
+  difficultyMix: { easy: number; medium: number; hard: number },
+): number {
+  return Math.min(
+    ...candidates.map((c) => getMaxBatchSize(c.id, difficultyMix)),
+  );
+}
+
 /**
  * Generates questions for ONE provider over its assigned syllabus part, in
- * batches of 15, tagging each question with its source. Best-effort: returns
- * whatever it could gather even if some batches fail.
+ * batches sized per provider (small for NVIDIA/OpenRouter, 15 for others),
+ * tagging each question with its source. Best-effort: returns whatever it
+ * could gather even if some batches fail.
  */
 async function generateForProvider(
   blueprint: ExamBlueprint,
@@ -603,7 +638,10 @@ async function generateForProvider(
     count: Math.max(1, Math.round((m.count / baseTotal) * count)),
   }));
   const scaledSection: BlueprintSection = { ...section, questionMix: scaledMix };
-  const batches = planSectionBatches(scaledSection, 15);
+  const batches = planSectionBatches(
+    scaledSection,
+    getMaxBatchSize(candidate.id, section.difficultyMix),
+  );
 
   for (const batch of batches) {
     if (opts.signal?.aborted) throw new Error('Generation cancelled.');
@@ -1444,7 +1482,10 @@ export async function generateTestWithAI(
     const totalCount = getSectionTotalQuestions(bpSection);
     if (totalCount <= 0) continue;
 
-    const batches = planSectionBatches(bpSection, 15);
+    const batches = planSectionBatches(
+      bpSection,
+      getEffectiveBatchSize(candidates, bpSection.difficultyMix),
+    );
     let collected: TestQuestion[] = [];
 
     // If we have 2+ providers and a real syllabus, split the syllabus across
