@@ -158,14 +158,16 @@ export function GenerateTestPage({
       setWarnings(result.warnings);
       onTestReady(result.test, startImmediately);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not generate mock test.';
+      setError(msg);
       if (err instanceof ServerAIErrorImpl) {
         setApiError(err);
-        setError(err.message);
       } else {
-        setApiError(null);
-        setError(
-          err instanceof Error ? err.message : 'Could not generate mock test.',
-        );
+        setApiError({
+          message: msg,
+          code: 'UNKNOWN',
+          retryable: false,
+        } as ServerAIError);
       }
     } finally {
       setIsGenerating(false);
