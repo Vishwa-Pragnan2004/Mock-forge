@@ -171,16 +171,19 @@ export function TestRunner({
       const q = sec?.questions[prev.currentQuestionIndex];
       if (!sec || !q) return;
 
-      const prevResp = prev.responses[q.id];
+      // Commit current question's answered/marked status before time-based
+      // state changes so an in-progress answer isn't lost on auto-advance.
+      const committedResponses = commitCurrentResponseStatus(test, prev);
+      const prevResp = committedResponses[q.id];
       const nextResponses = prevResp
         ? {
-            ...prev.responses,
+            ...committedResponses,
             [q.id]: {
               ...prevResp,
               timeSpentSeconds: prevResp.timeSpentSeconds + 1,
             },
           }
-        : prev.responses;
+        : committedResponses;
 
       if (test.timingMode === 'sectional') {
         const curSecLeft = Math.max(
