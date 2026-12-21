@@ -426,10 +426,11 @@ async function generateWithFailover<T>(
 
   // Collect every provider's result — slow providers run to completion and
   // their answers are pooled with faster providers' answers.
-  const [primaryResult, backupSettled] = await Promise.all([
-    primaryPromise,
-    backupPromise ?? Promise.resolve([]),
-  ]);
+  const [primaryResult, backupSettled]: [RunOneResult, RunOneResult[]] =
+    await Promise.all([
+      primaryPromise,
+      backupPromise ?? Promise.resolve<RunOneResult[]>([]),
+    ]);
 
   clearTimeout(hedgeTimer);
 
