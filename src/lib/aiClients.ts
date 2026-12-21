@@ -398,77 +398,50 @@ async function generateWithFailover<T>(
     }
   };
 
-  const HEDGE_DELAY_MS = 8000;
-
-  // Primary provider: start immediately (don't await yet — hedge timer runs
-  // concurrently so slow providers don't stall the run).
-  const primary = healthyCandidates[0];
-  const primaryPromise = runOne(primary);
-
-  // Hedge timer: if primary is slow, start backups in parallel
-  let hedgeFired = false;
-  let backupPromise:
-    | Promise<
-        Array<
-          | {
-              items: Array<{ item: T; provider: AIProviderId; model: string }>;
-              warnings: string[];
-            }
-          | { error: ServerAIError; provider: AIProviderId; model: string }
-          | null
-        >
-      >
-    | null = null;
-
-  const hedgeTimeout = setTimeout(() => {
-    hedgeFired = true;
-    backupPromise = Promise.all(
-      healthyCandidates.slice(1).map((c) => runOne(c)),
-    );
-  }, HEDGE_DELAY_MS);
-
-  // Wait for primary
-  const primaryResult = await primaryPromise;
-  clearTimeout(hedgeTimeout);
-
-  // If primary succeeded with enough questions, return early
-  if (
-    primaryResult &&
-    'items' in primaryResult &&
-    primaryResult.items.length >= minCount
-  ) {
-    return { items: primaryResult.items, warnings: primaryResult.warnings };
-  }
-
-  // Start backups if hedge hasn't fired yet
-  if (!hedgeFired && !backupPromise) {
-    backupPromise = Promise.all(
-      healthyCandidates.slice(1).map((c) => runOne(c)),
-    );
-  }
-  const backupSettled: Array<
+  type RunOneResult =
     | {
         items: Array<{ item: T; provider: AIProviderId; model: string }>;
         warnings: string[];
       }
     | { error: ServerAIError; provider: AIProviderId; model: string }
-    | null
-  > = await (backupPromise ??
-    Promise.resolve([] as Array<
-      | {
-          items: Array<{ item: T; provider: AIProviderId; model: string }>;
-          warnings: string[];
-        }
-      | { error: ServerAIError; provider: AIProviderId; model: string }
-      | null
-    >));
+    | null;
 
-  // Merge results: primary first, then backups round-robin
+  const HEDGE_DELAY_MS = 3000;
+
+  // Primary provider: start immediately.
+  const primary = healthyCandidates[0];
+  const primaryPromise = runOne(primary).catch(() => null as RunOneResult);
+
+  // Hedge timer: if primary is slow, start backups in parallel so slow
+  // providers (e.g. NVIDIA/OpenRouter) do not block faster providers.
+  // Slow providers are NOT cancelled — they run to completion and their
+  // answers are pooled together with faster providers' answers.
+  let backupPromise: Promise<RunOneResult[]> | null = null;
+
+  const hedgeTimer = setTimeout(() => {
+    backupPromise = Promise.all(
+      healthyCandidates.slice(1).map((c) => runOne(c).catch(() => null)),
+    );
+  }, HEDGE_DELAY_MS);
+
+  // Collect every provider's result — slow providers run to completion and
+  // their answers are pooled with faster providers' answers.
+  const [primaryResult, backupSettled] = await Promise.all([
+    primaryPromise,
+    backupPromise ?? Promise.resolve([]),
+  ]);
+
+  clearTimeout(hedgeTimer);
+
+  // Merge results: primary first, then backups round-robin.
   const allResults: Array<{
     items: Array<{ item: T; provider: AIProviderId; model: string }>;
     warnings: string[];
   }> = [];
-  if (primaryResult && 'items' in primaryResult) allResults.push(primaryResult);
+  if (primaryResult && 'items' in primaryResult) {
+    allResults.push(primaryResult);
+    warnings.push(...primaryResult.warnings);
+  }
   for (const r of backupSettled) {
     if (r && 'items' in r) {
       allResults.push(r);
