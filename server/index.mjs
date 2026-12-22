@@ -29,11 +29,23 @@ const server = http.createServer((req, res) => {
       return;
     }
 
-    const reqPath = decodeURIComponent((req.url || '/').split('?')[0]);
+    let reqPath;
+    try {
+      reqPath = decodeURIComponent((req.url || '/').split('?')[0]);
+    } catch {
+      reqPath = (req.url || '/').split('?')[0];
+    }
     const safeRel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
     let filePath = path.join(DIST_DIR, safeRel);
 
-    if (!filePath.startsWith(DIST_DIR) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    const distPrefix = DIST_DIR.endsWith(path.sep) ? DIST_DIR : DIST_DIR + path.sep;
+    if (
+      !filePath.startsWith(distPrefix) &&
+      filePath !== DIST_DIR
+    ) {
+      filePath = path.join(DIST_DIR, 'index.html');
+    }
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
       filePath = path.join(DIST_DIR, 'index.html');
     }
 

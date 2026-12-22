@@ -231,6 +231,9 @@ function buildEnvProviderConfig(env, provider, configured, overrideModel) {
 function validateProviderKeyMismatch(provider, apiKey) {
   const key = (apiKey || '').trim();
   if (!key) return;
+  // Custom (OpenAI-compatible) providers can use any key format, so skip
+  // prefix-based mismatch validation for them.
+  if (provider === 'custom') return;
   if (key.startsWith('gsk_') && provider !== 'groq') {
     throw new Error(
       "This API key starts with 'gsk_', which is a Groq Cloud key — not a " +
@@ -286,8 +289,12 @@ export function classifyUpstreamError(status, message) {
   if (status === 402 || /insufficient credits|no credits|credit limit/i.test(msg)) {
     return { code: UpstreamErrorCode.NO_CREDITS, retryable: false };
   }
-  // 401/403 Auth errors
-  if (status === 401 || status === 403 || /unauthorized|forbidden|invalid.*key/i.test(msg)) {
+  // 401/403 Auth errors (message patterns checked before bare status 400)
+  if (
+    status === 401 ||
+    status === 403 ||
+    /unauthorized|forbidden|invalid.*(key|token|credential)|authentication failed/i.test(msg)
+  ) {
     return { code: UpstreamErrorCode.AUTH_ERROR, retryable: false };
   }
   // 429/503 Rate limited
@@ -299,16 +306,22 @@ export function classifyUpstreamError(status, message) {
       retryAfterMs: retryAfter ? parseInt(retryAfter[1], 10) * 1000 : undefined,
     };
   }
-  // 404/410 Model retired
-  if (status === 404 || status === 410 || /not found|retired|deprecated|model.*not.*found/i.test(msg)) {
+  // 404/410 Model retired — require "model" in message so "account not found"
+  // doesn't false-positive into a 24-hour MODEL_RETIRED cooldown.
+  if ((status === 404 || status === 410) && /model/i.test(msg)) {
     return { code: UpstreamErrorCode.MODEL_RETIRED, retryable: false };
   }
-  // 400 Bad request (unsupported param etc.)
-  if (status === 400 || /bad request|unsupported|invalid parameter|response_format/i.test(msg)) {
+  if (/model.*(not found|retired|deprecated|unsupported)/i.test(msg)) {
+    return { code: UpstreamErrorCode.MODEL_RETIRED, retryable: false };
+  }
+  // 400 Bad request (unsupported param etc.) — message-based only; bare
+  // status 400 is not enough to avoid misclassifying auth errors.
+  if (/bad request|unsupported|invalid parameter|response_format/i.test(msg)) {
     return { code: UpstreamErrorCode.UNSUPPORTED_PARAM, retryable: false };
   }
-  // Timeout / network
-  if (/timeout|timed out|deadline|fetch|ECONNREFUSED|ECONNRESET|ENOTFOUND/i.test(msg)) {
+  // Timeout / network — do NOT match bare "fetch" (appears in many
+  // non-network messages); "fetch failed" is caught by NETWORK below.
+  if (/timeout|timed out|deadline|ECONNREFUSED|ECONNRESET|ENOTFOUND/i.test(msg)) {
     return { code: UpstreamErrorCode.TIMEOUT, retryable: true };
   }
   if (/network|connection|fetch failed/i.test(msg)) {
@@ -468,9 +481,20 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             }
             if (!classified.retryable) {
               tripCircuit('gemini', model, config.apiKey, classified.code);
-              throw new Error(
+              // Only AUTH_ERROR / NO_CREDITS abort the model fallback loop.
+              // MODEL_RETIRED and UNSUPPORTED_PARAM try the next Gemini model.
+              if (
+                classified.code === UpstreamErrorCode.AUTH_ERROR ||
+                classified.code === UpstreamErrorCode.NO_CREDITS
+              ) {
+                throw new Error(
+                  data?.error?.message || `Gemini API error (${res.status})`,
+                );
+              }
+              lastModelErr = new Error(
                 data?.error?.message || `Gemini API error (${res.status})`,
               );
+              continue;
             }
           }
           const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
@@ -514,71 +538,40 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
           max_tokens: 4000,
         };
 
-        let lastModelErr = null;
-        for (let cfAttempt = 0; cfAttempt < maxAttempts; cfAttempt++) {
-          const cfTimeoutSignal = AbortSignal.timeout(45000);
-          const cfFetchSignal = signal
-            ? AbortSignal.any([cfTimeoutSignal, signal])
-            : cfTimeoutSignal;
+        const res = await fetch(url, {
+          method: 'POST',
+          signal: fetchSignal,
+          headers,
+          body: JSON.stringify(body),
+        });
 
-          try {
-            const res = await fetch(url, {
-              method: 'POST',
-              signal: cfFetchSignal,
-              headers,
-              body: JSON.stringify(body),
-            });
-
-            const data = await res.json().catch(() => ({}));
-            if (res.status === 429 || res.status === 503) {
-              lastModelErr = new Error(
-                data?.error?.message || `Cloudflare Workers AI error (${res.status})`,
-              );
-              tripCircuit('cloudflare', model, config.apiKey, UpstreamErrorCode.RATE_LIMITED);
-              if (cfAttempt < maxAttempts - 1) {
-                await sleep(1500 * (cfAttempt + 1));
-                continue;
-              }
-              throw lastModelErr;
-            }
-            if (!res.ok) {
-              const cfMsg = data?.errors?.[0]?.message || data?.error?.message || '';
-              const classified = classifyUpstreamError(res.status, cfMsg);
-              lastModelErr = new Error(
-                cfMsg
-                  ? `Cloudflare Workers AI error (${res.status}): ${cfMsg}`
-                  : `Cloudflare Workers AI error (${res.status})`,
-              );
-              tripCircuit('cloudflare', model, config.apiKey, classified.code, classified.retryAfterMs);
-              throw lastModelErr;
-            }
-            const text = data?.result?.response;
-            if (!text) {
-              lastModelErr = new Error('Cloudflare Workers AI returned an empty response.');
-              if (cfAttempt < maxAttempts - 1) {
-                await sleep(1500 * (cfAttempt + 1));
-                continue;
-              }
-              throw lastModelErr;
-            }
-            recordCircuitSuccess('cloudflare', model, config.apiKey);
-            return { text, model };
-          } catch (err) {
-            lastModelErr = err instanceof Error ? err : new Error('Cloudflare Workers AI request failed');
-            if (signal?.aborted) throw lastModelErr;
-            const classified = classifyUpstreamError(null, lastModelErr.message);
-            if (
-              cfAttempt < maxAttempts - 1 &&
-              classified.retryable
-            ) {
-              await sleep(1500 * (cfAttempt + 1));
-              continue;
-            }
-            throw lastModelErr;
-          }
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 429 || res.status === 503) {
+          const err = new Error(
+            data?.error?.message || `Cloudflare Workers AI error (${res.status})`,
+          );
+          err.status = res.status;
+          tripCircuit('cloudflare', model, config.apiKey, UpstreamErrorCode.RATE_LIMITED);
+          throw err;
         }
-        if (lastModelErr) throw lastModelErr;
-        throw new Error('Cloudflare Workers AI returned no response.');
+        if (!res.ok) {
+          const cfMsg = data?.errors?.[0]?.message || data?.error?.message || '';
+          const classified = classifyUpstreamError(res.status, cfMsg);
+          const err = new Error(
+            cfMsg
+              ? `Cloudflare Workers AI error (${res.status}): ${cfMsg}`
+              : `Cloudflare Workers AI error (${res.status})`,
+          );
+          err.status = res.status;
+          tripCircuit('cloudflare', model, config.apiKey, classified.code, classified.retryAfterMs);
+          throw err;
+        }
+        const text = data?.result?.response;
+        if (!text) {
+          throw new Error('Cloudflare Workers AI returned an empty response.');
+        }
+        recordCircuitSuccess('cloudflare', model, config.apiKey);
+        return { text, model };
       }
 
       // OpenAI-compatible path (Groq, OpenRouter, Ollama, Custom)
@@ -711,16 +704,17 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
         }
 
         if (res.status === 429 || res.status === 503) {
-          lastModelErr = new Error(
+          const err = new Error(
             data?.error?.message || `${config.providerLabel} error (${res.status})`,
           );
+          err.status = res.status;
           tripCircuit(config.provider, model, config.apiKey, UpstreamErrorCode.RATE_LIMITED);
           if (fallbackModels.length > 0) continue;
           if (attempt < maxAttempts - 1) {
             await sleep(1500 * (attempt + 1));
             continue;
           }
-          throw lastModelErr;
+          throw err;
         }
         if (!res.ok) {
           const msg = data?.error?.message || `${config.providerLabel} error (${res.status})`;
@@ -764,7 +758,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
       }
       // Retry only transient errors: RATE_LIMITED, TIMEOUT, NETWORK.
       // AUTH_ERROR, NO_CREDITS, MODEL_RETIRED, UNSUPPORTED_PARAM are NOT retried.
-      const classified = classifyUpstreamError(null, lastErr.message);
+      const classified = classifyUpstreamError(lastErr.status ?? null, lastErr.message);
       if (
         attempt < maxAttempts - 1 &&
         classified.retryable
@@ -926,10 +920,20 @@ export function createAIMiddleware(rootDir = process.cwd()) {
         });
       } catch (err) {
         const classified = classifyUpstreamError(
-          null,
+          err.status ?? null,
           err instanceof Error ? err.message : 'Server AI call failed',
         );
-        return sendJson(res, 500, {
+        const statusMap = {
+          [UpstreamErrorCode.AUTH_ERROR]: 401,
+          [UpstreamErrorCode.NO_CREDITS]: 402,
+          [UpstreamErrorCode.RATE_LIMITED]: 429,
+          [UpstreamErrorCode.MODEL_RETIRED]: 404,
+          [UpstreamErrorCode.UNSUPPORTED_PARAM]: 400,
+          [UpstreamErrorCode.TIMEOUT]: 504,
+          [UpstreamErrorCode.NETWORK]: 503,
+        };
+        const status = statusMap[classified.code] ?? 500;
+        return sendJson(res, status, {
           ok: false,
           error: err instanceof Error ? err.message : 'Server AI call failed',
           code: classified.code,

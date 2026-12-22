@@ -233,9 +233,12 @@ function buildProviderCandidates(
         model,
       );
     }
-  } else {
+  } else if (!serverHealth?.ready) {
+    // Server health unknown/not ready; let the server decide the provider.
     push(null, primaryId, settings.providers[primaryId]?.model ?? '');
   }
+  // If server is ready but primaryId isn't configured, skip — step 2 covers
+  // the configured providers so we don't schedule the same server provider twice.
 
   // 2. Other env-configured providers on the server
   const envProviders = serverHealth?.configuredProviders ?? [];
@@ -424,15 +427,17 @@ async function generateWithFailover<T>(
     );
   }, HEDGE_DELAY_MS);
 
-  // Collect every provider's result — slow providers run to completion and
-  // their answers are pooled with faster providers' answers.
-  const [primaryResult, backupSettled]: [RunOneResult, RunOneResult[]] =
-    await Promise.all([
-      primaryPromise,
-      backupPromise ?? Promise.resolve<RunOneResult[]>([]),
-    ]);
-
+  const primaryResult = await primaryPromise;
   clearTimeout(hedgeTimer);
+
+  // Ensure backup providers run to completion and their results are pooled
+  // (not cancelled). If the hedge timer hasn't fired yet (primary was fast),
+  // start backups now so their answers contribute to the pool.
+  const backupSettled: RunOneResult[] = backupPromise
+    ? await backupPromise
+    : await Promise.all(
+        healthyCandidates.slice(1).map((c) => runOne(c).catch(() => null)),
+      );
 
   // Merge results: primary first, then backups round-robin.
   const allResults: Array<{
@@ -520,28 +525,33 @@ async function planSyllabusParts(
   const fallback = splitSyllabusFallback(section.syllabus, parts);
   if (parts <= 1) return fallback;
 
-  try {
-    const prompt = buildSyllabusSplitPrompt(
-      blueprint.name,
-      section.name,
-      section.syllabus,
-      parts,
-      blueprint.examGoal,
-    );
-    opts.onPrompt?.(candidates[0].id, candidates[0].model, prompt);
-    const reply = await callServerAIRaw(
-      prompt,
-      candidates[0].override,
-      true,
-      opts.signal,
-    );
-    const parsed = parseSyllabusSplit(reply.text, parts);
-    if (parsed.length === parts) return parsed;
-    // Partial planner output: keep parsed parts, fill the rest from fallback.
-    return Array.from({ length: parts }, (_, i) => parsed[i] ?? fallback[i]);
-  } catch {
-    return fallback;
+  const healthy = candidates.filter((c) => !isClientCircuitBroken(c.id, c.model));
+  for (const c of healthy) {
+    try {
+      const prompt = buildSyllabusSplitPrompt(
+        blueprint.name,
+        section.name,
+        section.syllabus,
+        parts,
+        blueprint.examGoal,
+      );
+      opts.onPrompt?.(c.id, c.model, prompt);
+      const reply = await callServerAIRaw(
+        prompt,
+        c.override,
+        true,
+        opts.signal,
+      );
+      const parsed = parseSyllabusSplit(reply.text, parts);
+      if (parsed.length === parts) return parsed;
+      // Partial planner output: keep parsed parts, fill the rest from fallback.
+      return Array.from({ length: parts }, (_, i) => parsed[i] ?? fallback[i]);
+    } catch (err) {
+      const classified = classifyClientError(err);
+      tripClientCircuit(c.id, c.model, classified.code, classified.retryAfterMs);
+    }
   }
+  return fallback;
 }
 
 /** Deterministic shuffle (Fisher–Yates) so assembly is random but stable. */
@@ -589,6 +599,35 @@ function getEffectiveBatchSize(
 }
 
 /**
+ * Scales a question mix proportionally to a target count, distributing any
+ * rounding remainder to the types with the largest fractional shares. Never
+ * forces a minimum of 1 per type (so small targets don't over-request), and
+ * the returned counts sum exactly to `targetCount`.
+ */
+function scaleQuestionMix<T extends { count: number }>(
+  mix: T[],
+  targetCount: number,
+): T[] {
+  if (targetCount <= 0 || mix.length === 0) return [];
+  const total = mix.reduce((s, m) => s + m.count, 0) || 1;
+  const scaled = mix.map((m, i) => {
+    const raw = (m.count / total) * targetCount;
+    return { index: i, ...m, count: Math.floor(raw), frac: raw - Math.floor(raw) };
+  });
+  let sum = scaled.reduce((s, m) => s + m.count, 0);
+  const remainder = targetCount - sum;
+  if (remainder > 0) {
+    const order = [...scaled].sort((a, b) => b.frac - a.frac);
+    for (let i = 0; i < remainder; i++) {
+      scaled[order[i].index].count += 1;
+    }
+  }
+  return scaled
+    .map(({ index: _index, frac: _frac, ...rest }) => rest)
+    .filter((m) => m.count > 0) as T[];
+}
+
+/**
  * Generates questions for ONE provider over its assigned syllabus part, in
  * batches sized per provider (small for NVIDIA/OpenRouter, 15 for others),
  * tagging each question with its source. Best-effort: returns whatever it
@@ -606,11 +645,7 @@ async function generateForProvider(
   const collected: TestQuestion[] = [];
   // Scale the section's real type mix up to the requested (overage) count.
   const baseMix = section.questionMix.filter((m) => m.count > 0);
-  const baseTotal = baseMix.reduce((s, m) => s + m.count, 0) || 1;
-  const scaledMix = baseMix.map((m) => ({
-    ...m,
-    count: Math.max(1, Math.round((m.count / baseTotal) * count)),
-  }));
+  const scaledMix = scaleQuestionMix(baseMix, count);
   const scaledSection: BlueprintSection = { ...section, questionMix: scaledMix };
   const batches = planSectionBatches(
     scaledSection,
@@ -619,6 +654,14 @@ async function generateForProvider(
 
   for (const batch of batches) {
     if (opts.signal?.aborted) throw new Error('Generation cancelled.');
+    if (isClientCircuitBroken(candidate.id, candidate.model)) {
+      recordActivity(opts.onActivity, candidate.id, candidate.model, {
+        status: 'failed',
+        produced: 0,
+        note: 'Provider on cooldown (rate-limited or out of credits).',
+      }, opts.activityStore);
+      break;
+    }
     const avoidStems = collected
       .slice(-20)
       .map((q) => `[${q.topic}] ${q.prompt.slice(0, 90)}`);
@@ -631,6 +674,7 @@ async function generateForProvider(
       syllabusOverride: part,
       focusNote: part,
     });
+    await acquireCallSlot();
     try {
       opts.onPrompt?.(candidate.id, candidate.model, prompt);
       const reply = await callServerAIRaw(
@@ -655,11 +699,15 @@ async function generateForProvider(
       if (opts.signal?.aborted) {
         throw new Error('Generation cancelled.');
       }
+      const classified = classifyClientError(err);
+      tripClientCircuit(candidate.id, candidate.model, classified.code, classified.retryAfterMs);
       recordActivity(opts.onActivity, candidate.id, candidate.model, {
         status: 'failed',
         produced: 0,
         note: err instanceof Error ? err.message : 'AI request failed',
       }, opts.activityStore);
+    } finally {
+      releaseCallSlot();
     }
   }
 
@@ -675,23 +723,31 @@ async function generateForProvider(
       .slice(-20)
       .map((q) => `[${q.topic}] ${q.prompt.slice(0, 90)}`);
 
-    // Scale the mix for just the missing count
-    const topUpMix = baseMix.map((m) => ({
-      ...m,
-      count: Math.max(1, Math.round((m.count / baseTotal) * missing)),
-    }));
+    // Scale the mix for just the missing count (no min-1 floor so small
+    // top-ups don't over-request or exceed provider batch caps).
+    const topUpMix = scaleQuestionMix(baseMix, missing);
+    const topUpTotal = topUpMix.reduce((s, m) => s + m.count, 0);
 
     const topUpPrompt = buildSectionPrompt(blueprint, { ...scaledSection, questionMix: topUpMix }, {
       batchIndex: 0,
       totalBatches: 1,
-      countOverride: topUpMix.reduce((s, m) => s + m.count, 0),
-      mixOverride: topUpMix.filter((m) => m.count > 0),
+      countOverride: topUpTotal,
+      mixOverride: topUpMix,
       avoidStems,
       syllabusOverride: part,
       focusNote: part,
     });
 
+    if (isClientCircuitBroken(candidate.id, candidate.model)) {
+      recordActivity(opts.onActivity, candidate.id, candidate.model, {
+        status: 'failed',
+        produced: 0,
+        note: 'Provider on cooldown (rate-limited or out of credits).',
+      }, opts.activityStore);
+      break;
+    }
     const before = collected.length;
+    await acquireCallSlot();
     try {
       opts.onPrompt?.(candidate.id, candidate.model, topUpPrompt);
       const reply = await callServerAIRaw(topUpPrompt, candidate.override, true, opts.signal);
@@ -709,12 +765,16 @@ async function generateForProvider(
       if (opts.signal?.aborted) {
         throw new Error('Generation cancelled.');
       }
+      const classified = classifyClientError(err);
+      tripClientCircuit(candidate.id, candidate.model, classified.code, classified.retryAfterMs);
       recordActivity(opts.onActivity, candidate.id, candidate.model, {
         status: 'failed',
         produced: 0,
         note: err instanceof Error ? err.message : 'AI request failed',
       }, opts.activityStore);
       break;
+    } finally {
+      releaseCallSlot();
     }
 
     if (collected.length === before) break; // No forward progress
@@ -1176,60 +1236,66 @@ async function verifyQuestionKeys(
 Questions:
 ${JSON.stringify(itemsForCheck)}`;
 
-    try {
-      const candidates = buildProviderCandidates(settings, serverHealth);
-      const ap = allowedProviders?.filter(Boolean);
-      const filtered = ap && ap.length > 0
-        ? candidates.filter((c) => ap.includes(c.id))
-        : candidates;
-      if (filtered.length === 0) continue;
+    const candidates = buildProviderCandidates(settings, serverHealth);
+    const healthy = candidates
+      .filter((c: ProviderCandidate) => {
+        const ap = allowedProviders?.filter(Boolean);
+        return !ap || ap.length === 0 || ap.includes(c.id);
+      })
+      .filter((c: ProviderCandidate) => !isClientCircuitBroken(c.id, c.model));
+    if (healthy.length === 0) continue;
 
-      const c = filtered[0];
-      const reply = await callServerAIRaw(
-        verifyPrompt,
-        c.override,
-        true,
-        signal,
-      );
-      const stripped = stripMarkdownFences(reply.text.trim());
-      const extracted = extractBalancedJson(stripped);
-      const parsed = JSON.parse(repairLlmJson(extracted)) as {
-        answers?: Array<{
-          index: number;
-          correctOptions?: string[];
-          numericalAnswer?: number | null;
-        }>;
-      };
-      const byIdx = new Map<
-        number,
-        { correctOptions?: string[]; numericalAnswer?: number | null }
-      >();
-      parsed.answers?.forEach((a) => byIdx.set(a.index, a));
+    for (const c of healthy) {
+      try {
+        const reply = await callServerAIRaw(
+          verifyPrompt,
+          c.override,
+          true,
+          signal,
+        );
+        const stripped = stripMarkdownFences(reply.text.trim());
+        const extracted = extractBalancedJson(stripped);
+        const parsed = JSON.parse(repairLlmJson(extracted)) as {
+          answers?: Array<{
+            index: number;
+            correctOptions?: string[];
+            numericalAnswer?: number | null;
+          }>;
+        };
+        const byIdx = new Map<
+          number,
+          { correctOptions?: string[]; numericalAnswer?: number | null }
+        >();
+        parsed.answers?.forEach((a) => byIdx.set(a.index, a));
 
-      slice.forEach((q, localIdx) => {
-        const checked = byIdx.get(localIdx);
-        if (!checked) return;
-        if (q.type === 'numerical' && typeof checked.numericalAnswer === 'number') {
-          const tol = Math.max(0.05, q.numericalTolerance ?? 0.05);
-          const matches =
-            q.numericalAnswer !== undefined &&
-            Math.abs(checked.numericalAnswer - q.numericalAnswer) <= tol;
-          updated[start + localIdx] = { ...q, verified: matches };
-        } else if (
-          q.type !== 'numerical' &&
-          Array.isArray(checked.correctOptions)
-        ) {
-          const a = [...q.correctOptions].sort().join(',');
-          const b = [...checked.correctOptions]
-            .map((x) => x.toUpperCase())
-            .sort()
-            .join(',');
-          updated[start + localIdx] = { ...q, verified: a === b };
-        }
-      });
-    } catch {
-      // Verification is best-effort; keep questions intact
+        slice.forEach((q, localIdx) => {
+          const checked = byIdx.get(localIdx);
+          if (!checked) return;
+          if (q.type === 'numerical' && typeof checked.numericalAnswer === 'number') {
+            const tol = Math.max(0.05, q.numericalTolerance ?? 0.05);
+            const matches =
+              q.numericalAnswer !== undefined &&
+              Math.abs(checked.numericalAnswer - q.numericalAnswer) <= tol;
+            updated[start + localIdx] = { ...q, verified: matches };
+          } else if (
+            q.type !== 'numerical' &&
+            Array.isArray(checked.correctOptions)
+          ) {
+            const a = [...q.correctOptions].sort().join(',');
+            const b = [...checked.correctOptions]
+              .map((x) => x.toUpperCase())
+              .sort()
+              .join(',');
+            updated[start + localIdx] = { ...q, verified: a === b };
+          }
+        });
+        break;
+      } catch (err) {
+        const classified = classifyClientError(err);
+        tripClientCircuit(c.id, c.model, classified.code, classified.retryAfterMs);
+      }
     }
+    // Verification is best-effort; if all providers failed, keep questions intact
   }
 
   return updated;
@@ -1321,7 +1387,7 @@ export async function topUpTestQuestions(
         batchIndex: 0,
         totalBatches: 1,
         countOverride: missing,
-        mixOverride: bpSection.questionMix.filter((m) => m.count > 0),
+        mixOverride: scaleQuestionMix(bpSection.questionMix.filter((m) => m.count > 0), missing),
         avoidStems,
       });
 
@@ -1634,7 +1700,7 @@ export async function generateTestWithAI(
         batchIndex: 0,
         totalBatches: 1,
         countOverride: missing,
-        mixOverride: bpSection.questionMix.filter((m) => m.count > 0),
+        mixOverride: scaleQuestionMix(bpSection.questionMix.filter((m) => m.count > 0), missing),
         avoidStems,
       });
 

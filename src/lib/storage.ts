@@ -30,7 +30,7 @@ export const DEFAULT_AI_SETTINGS: AIProviderSettings = {
     },
     openrouter: {
       apiKey: '',
-      model: 'baidu/ernie-5.5-flash-preview:free',
+      model: 'openrouter/free',
       baseUrl: 'https://openrouter.ai/api/v1',
     },
     nvidia: {
