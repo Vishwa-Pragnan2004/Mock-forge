@@ -133,7 +133,9 @@ export function resolveServerProvider(env, override) {
       }
       throw new Error(
         `${PROVIDER_LABELS[p] || p} is not configured in server .env. ` +
-        `Set ${p.toUpperCase()}_API_KEY (or provide a key in AI Settings).`,
+        (p === 'cloudflare'
+          ? 'Set CLOUDFLARE_API_TOKEN (or CLOUDFLARE_API_KEY) and CLOUDFLARE_ACCOUNT_ID in server .env, or provide a key in AI Settings.'
+          : `Set ${p.toUpperCase()}_API_KEY (or provide a key in AI Settings).`),
       );
     }
     if (!hasModel) {
@@ -144,6 +146,21 @@ export function resolveServerProvider(env, override) {
     }
     const needsKey = p !== 'ollama' && p !== 'custom';
     if (!needsKey || (override.apiKey && override.apiKey.trim())) {
+      let baseUrl = (override.baseUrl || DEFAULT_URLS[p] || '').trim();
+      // Cloudflare base URL contains {ACCOUNT_ID} — substitute from server env.
+      // If it's still a literal placeholder after substitution, the user must
+      // set CLOUDFLARE_ACCOUNT_ID in .env (or provide a full baseUrl).
+      if (p === 'cloudflare') {
+        const accountId = (env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+        if (accountId) {
+          baseUrl = baseUrl.replace(/{ACCOUNT_ID}/g, accountId);
+        }
+        if (/{ACCOUNT_ID}/.test(baseUrl)) {
+          throw new Error(
+            'Cloudflare base URL still contains {ACCOUNT_ID}. Set CLOUDFLARE_ACCOUNT_ID in server .env, or provide a complete baseUrl in AI Settings.',
+          );
+        }
+      }
       return {
         ready: true,
         source: 'client',
@@ -151,7 +168,7 @@ export function resolveServerProvider(env, override) {
         providerLabel: PROVIDER_LABELS[p] || 'AI Provider',
         apiKey: (override.apiKey || '').trim(),
         model: override.model.trim(),
-        baseUrl: (override.baseUrl || DEFAULT_URLS[p] || '').trim(),
+        baseUrl,
       };
     }
   }
@@ -208,13 +225,24 @@ function buildEnvProviderConfig(env, provider, configured, overrideModel) {
     nvidia: env.NVIDIA_BASE_URL || DEFAULT_URLS.nvidia,
     ollama: env.OLLAMA_BASE_URL || DEFAULT_URLS.ollama,
     custom: env.CUSTOM_AI_BASE_URL || '',
-    cloudflare:
-      env.CLOUDFLARE_BASE_URL ||
-      DEFAULT_URLS.cloudflare.replace(
-        '{ACCOUNT_ID}',
-        env.CLOUDFLARE_ACCOUNT_ID || '',
-      ),
+    cloudflare: env.CLOUDFLARE_BASE_URL || '',
   };
+
+  // Cloudflare base URL contains {ACCOUNT_ID} — substitute from server env.
+  // If it's still a literal placeholder, the user must set CLOUDFLARE_ACCOUNT_ID.
+  let cloudflareBaseUrl = urlMap.cloudflare;
+  if (!cloudflareBaseUrl) {
+    cloudflareBaseUrl = DEFAULT_URLS.cloudflare.replace(
+      '{ACCOUNT_ID}',
+      env.CLOUDFLARE_ACCOUNT_ID || '',
+    );
+  }
+  if (/{ACCOUNT_ID}/.test(cloudflareBaseUrl)) {
+    throw new Error(
+      'Cloudflare base URL still contains {ACCOUNT_ID}. Set CLOUDFLARE_ACCOUNT_ID in server .env, or set CLOUDFLARE_BASE_URL to a complete URL.',
+    );
+  }
+  urlMap.cloudflare = cloudflareBaseUrl;
 
   return {
     ready: true,
@@ -548,10 +576,14 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
         const data = await res.json().catch(() => ({}));
         if (res.status === 429 || res.status === 503) {
           const err = new Error(
-            data?.error?.message || `Cloudflare Workers AI error (${res.status})`,
+            data?.errors?.[0]?.message || data?.error?.message || `Cloudflare Workers AI error (${res.status})`,
           );
           err.status = res.status;
-          tripCircuit('cloudflare', model, config.apiKey, UpstreamErrorCode.RATE_LIMITED);
+          // Only trip the circuit when no retries remain. Otherwise the outer
+          // attempt loop retries, and a tripped circuit would block attempt 2+.
+          if (attempt === maxAttempts - 1) {
+            tripCircuit('cloudflare', model, config.apiKey, UpstreamErrorCode.RATE_LIMITED);
+          }
           throw err;
         }
         if (!res.ok) {
