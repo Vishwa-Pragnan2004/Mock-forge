@@ -229,20 +229,30 @@ function buildEnvProviderConfig(env, provider, configured, overrideModel) {
   };
 
   // Cloudflare base URL contains {ACCOUNT_ID} — substitute from server env.
-  // If it's still a literal placeholder, the user must set CLOUDFLARE_ACCOUNT_ID.
-  let cloudflareBaseUrl = urlMap.cloudflare;
-  if (!cloudflareBaseUrl) {
-    cloudflareBaseUrl = DEFAULT_URLS.cloudflare.replace(
-      '{ACCOUNT_ID}',
-      env.CLOUDFLARE_ACCOUNT_ID || '',
-    );
+  // If it's still a literal placeholder after substitution, the user must set
+  // CLOUDFLARE_ACCOUNT_ID (or provide a complete CLOUDFLARE_BASE_URL).
+  if (provider === 'cloudflare') {
+    let cloudflareBaseUrl = urlMap.cloudflare;
+    if (!cloudflareBaseUrl) {
+      cloudflareBaseUrl = DEFAULT_URLS.cloudflare.replace(
+        '{ACCOUNT_ID}',
+        env.CLOUDFLARE_ACCOUNT_ID || '',
+      );
+    } else if (/{ACCOUNT_ID}/.test(cloudflareBaseUrl)) {
+      // Explicitly set CLOUDFLARE_BASE_URL still contains the placeholder —
+      // try substituting from env before giving up.
+      cloudflareBaseUrl = cloudflareBaseUrl.replace(
+        '{ACCOUNT_ID}',
+        env.CLOUDFLARE_ACCOUNT_ID || '',
+      );
+    }
+    if (/{ACCOUNT_ID}/.test(cloudflareBaseUrl)) {
+      throw new Error(
+        'Cloudflare base URL still contains {ACCOUNT_ID}. Set CLOUDFLARE_ACCOUNT_ID in server .env, or set CLOUDFLARE_BASE_URL to a complete URL.',
+      );
+    }
+    urlMap.cloudflare = cloudflareBaseUrl;
   }
-  if (/{ACCOUNT_ID}/.test(cloudflareBaseUrl)) {
-    throw new Error(
-      'Cloudflare base URL still contains {ACCOUNT_ID}. Set CLOUDFLARE_ACCOUNT_ID in server .env, or set CLOUDFLARE_BASE_URL to a complete URL.',
-    );
-  }
-  urlMap.cloudflare = cloudflareBaseUrl;
 
   return {
     ready: true,
