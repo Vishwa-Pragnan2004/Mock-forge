@@ -325,6 +325,7 @@ async function generateWithFailover<T>(
   opts: FailoverGenOptions,
   minCount: number,
   parse: (text: string) => { items: T[]; warnings: string[] },
+  difficultyMix?: { easy: number; medium: number; hard: number },
 ): Promise<{
   items: Array<{ item: T; provider: AIProviderId; model: string }>;
   warnings: string[];
@@ -371,8 +372,20 @@ async function generateWithFailover<T>(
       await acquireCallSlot();
       try {
         opts.onPrompt?.(candidate.id, candidate.model, prompt);
+        // Cap the requested count for limited-batch providers (NVIDIA/OpenRouter)
+        // so heavy lifters (Gemini/Groq/OpenRouter-free) aren't capped by them.
+        let cappedPrompt = prompt;
+        if (difficultyMix) {
+          const maxForCandidate = getMaxBatchSize(candidate.id, difficultyMix);
+          if (maxForCandidate < minCount) {
+            cappedPrompt = prompt.replace(
+              /- Total Questions to Output: \d+/,
+              `- Total Questions to Output: ${maxForCandidate}`,
+            );
+          }
+        }
         const reply = await callServerAIRaw(
-          prompt, candidate.override, true, opts.signal,
+          cappedPrompt, candidate.override, true, opts.signal,
         );
         const parsed = parse(reply.text);
         recordActivity(opts.onActivity, candidate.id, candidate.model, {
@@ -587,13 +600,15 @@ function getMaxBatchSize(
   return dominant === 'easy' ? 2 : 1;
 }
 
-/** Returns the effective max batch size across all candidates, so no provider
- * is asked for more questions than it can handle in a single call. */
+/** Returns the effective max batch size across all candidates, so heavy lifters
+ * (Gemini/Groq/OpenRouter-free) are not capped by NVIDIA/OpenRouter's small
+ * batch limits. Each candidate's actual request count is capped individually
+ * inside generateWithFailover's runOne. */
 function getEffectiveBatchSize(
   candidates: ProviderCandidate[],
   difficultyMix: { easy: number; medium: number; hard: number },
 ): number {
-  return Math.min(
+  return Math.max(
     ...candidates.map((c) => getMaxBatchSize(c.id, difficultyMix)),
   );
 }
@@ -1406,6 +1421,7 @@ export async function topUpTestQuestions(
             );
             return { items: parsed.questions, warnings: parsed.warnings };
           },
+          bpSection.difficultyMix,
         );
         const fresh = result.items
           .filter((e) => !existingStems.has(e.item.prompt.slice(0, 90)))
@@ -1635,6 +1651,7 @@ export async function generateTestWithAI(
             );
             return { items: parsed.questions, warnings: parsed.warnings };
           },
+          bpSection.difficultyMix,
         );
         const tagged = result.items.map((e) => ({
           ...e.item,
@@ -1719,6 +1736,7 @@ export async function generateTestWithAI(
             );
             return { items: parsed.questions, warnings: parsed.warnings };
           },
+          bpSection.difficultyMix,
         );
         const fresh = result.items
           .filter((e) => !existingStems.has(e.item.prompt.slice(0, 90)))

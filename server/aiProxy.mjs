@@ -514,6 +514,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
               lastModelErr = new Error(
                 data?.error?.message || `Gemini API error (${res.status})`,
               );
+              lastModelErr.status = res.status;
               tripCircuit('gemini', model, config.apiKey, classified.code, classified.retryAfterMs);
               continue;
             }
@@ -525,13 +526,16 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
                 classified.code === UpstreamErrorCode.AUTH_ERROR ||
                 classified.code === UpstreamErrorCode.NO_CREDITS
               ) {
-                throw new Error(
+                const err = new Error(
                   data?.error?.message || `Gemini API error (${res.status})`,
                 );
+                err.status = res.status;
+                throw err;
               }
               lastModelErr = new Error(
                 data?.error?.message || `Gemini API error (${res.status})`,
               );
+              lastModelErr.status = res.status;
               continue;
             }
           }
@@ -734,7 +738,9 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
               const msg2 = data2?.error?.message || `${config.providerLabel} error (${res2.status})`;
               const classified = classifyUpstreamError(res2.status, msg2);
               tripCircuit('nvidia', model, config.apiKey, classified.code, classified.retryAfterMs);
-              throw new Error(msg2);
+              const err2 = new Error(msg2);
+              err2.status = res2.status;
+              throw err2;
             }
             const text2 = data2?.choices?.[0]?.message?.content;
             if (!text2) {
@@ -763,12 +769,15 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
           const classified = classifyUpstreamError(res.status, msg);
           if (config.provider === 'openrouter' && res.status === 401) {
             tripCircuit('openrouter', model, config.apiKey, classified.code);
-            throw new Error(
+            const err = new Error(
               `${msg}. Verify that you pasted a valid OpenRouter key (starts with sk-or-) and not a Groq/Gemini key.`,
             );
+            err.status = res.status;
+            throw err;
           }
           tripCircuit(config.provider, model, config.apiKey, classified.code, classified.retryAfterMs);
           lastModelErr = new Error(msg);
+          lastModelErr.status = res.status;
           // Only AUTH_ERROR and NO_CREDITS abort the fallback loop. MODEL_RETIRED
           // and UNSUPPORTED_PARAM should try the next configured fallback model.
           if (
