@@ -401,7 +401,14 @@ async function generateWithFailover<T>(
         releaseCallSlot();
       }
     } catch (err) {
-      const classified = classifyClientError(err);
+      // Trust the error code/classification sent by the server (set in
+      // callServerAIRaw from data.code / data.retryable / data.retryAfterMs).
+      // Only fall back to client-side string matching if the server didn't
+      // provide a structured code.
+      const serverErr = err as { code?: string; retryable?: boolean; retryAfterMs?: number } | undefined;
+      let classified = serverErr?.code && serverErr.code !== 'UNKNOWN'
+        ? { code: serverErr.code, retryable: serverErr.retryable ?? false, retryAfterMs: serverErr.retryAfterMs }
+        : classifyClientError(err);
       tripClientCircuit(candidate.id, candidate.model, classified.code, classified.retryAfterMs);
       const msg = err instanceof Error ? err.message : 'AI request failed';
       recordActivity(opts.onActivity, candidate.id, candidate.model, {

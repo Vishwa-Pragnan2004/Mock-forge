@@ -542,13 +542,19 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
           const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
           if (!text) {
             lastModelErr = new Error('Gemini returned an empty response.');
+            lastModelErr.status = res.status;
             continue;
           }
           recordCircuitSuccess('gemini', model, config.apiKey);
           return { text, model };
         }
-        if (lastModelErr) throw lastModelErr;
-        throw new Error('Gemini returned no response.');
+        if (lastModelErr) {
+          lastModelErr.status = lastModelErr.status ?? res.status;
+          throw lastModelErr;
+        }
+        const err = new Error('Gemini returned no response.');
+        err.status = res.status;
+        throw err;
       }
 
       // Cloudflare Workers AI: {baseUrl}/{model} with Bearer token auth
@@ -614,7 +620,9 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
         }
         const text = data?.result?.response;
         if (!text) {
-          throw new Error('Cloudflare Workers AI returned an empty response.');
+          const err = new Error('Cloudflare Workers AI returned an empty response.');
+          err.status = res.status;
+          throw err;
         }
         recordCircuitSuccess('cloudflare', model, config.apiKey);
         return { text, model };
@@ -744,7 +752,9 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             }
             const text2 = data2?.choices?.[0]?.message?.content;
             if (!text2) {
-              throw new Error('AI provider returned an empty response.');
+              const err = new Error('AI provider returned an empty response.');
+              err.status = res2.status;
+              throw err;
             }
             recordCircuitSuccess('nvidia', model, config.apiKey);
             return { text: text2, model };
@@ -792,6 +802,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
         const text = data?.choices?.[0]?.message?.content;
         if (!text) {
           lastModelErr = new Error('AI provider returned an empty response.');
+          lastModelErr.status = res.status;
           if (fallbackModels.length > 0) continue;
           throw lastModelErr;
         }
@@ -799,8 +810,13 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
         if (config.provider === 'nvidia') nvidiaJsonCapable.set(model, true);
         return { text, model };
       }
-      if (lastModelErr) throw lastModelErr;
-      throw new Error('AI provider returned no response.');
+      if (lastModelErr) {
+        lastModelErr.status = lastModelErr.status ?? res.status;
+        throw lastModelErr;
+      }
+      const err = new Error('AI provider returned no response.');
+      err.status = res.status;
+      throw err;
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error('AI request failed');
       // Don't retry if the client aborted the request (signal already dead)
