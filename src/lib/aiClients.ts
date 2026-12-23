@@ -463,15 +463,53 @@ async function generateWithFailover<T>(
   const allResults: Array<{
     items: Array<{ item: T; provider: AIProviderId; model: string }>;
     warnings: string[];
+    provider: AIProviderId;
+    model: string;
   }> = [];
-  if (primaryResult && 'items' in primaryResult) {
-    allResults.push(primaryResult);
-    warnings.push(...primaryResult.warnings);
-  }
-  for (const r of backupSettled) {
+  const emptyProviders: Array<{ provider: AIProviderId; model: string }> = [];
+  const erroredProviders: Array<{ provider: AIProviderId; model: string; message: string }> = [];
+
+  const registerResult = (
+    r: RunOneResult | null,
+    provider: AIProviderId,
+    model: string,
+  ) => {
     if (r && 'items' in r) {
-      allResults.push(r);
-      warnings.push(...r.warnings);
+      if (r.items.length === 0) {
+        emptyProviders.push({ provider, model });
+      } else {
+        allResults.push({ ...r, provider, model });
+        warnings.push(...r.warnings);
+      }
+    } else if (r && !('items' in r)) {
+      erroredProviders.push({
+        provider,
+        model,
+        message: r.error.message,
+      });
+    }
+    // r is null: skip (already filtered out by callers)
+  };
+
+  const primaryProvider = primary.id;
+  const primaryModel =
+    primary?.model ?? opts.settings.providers[primary.id]?.model ?? '';
+  registerResult(primaryResult, primaryProvider, primaryModel);
+
+  for (let i = 0; i < backupSettled.length; i++) {
+    const r = backupSettled[i];
+    if (!r) continue;
+    const backupCandidate = healthyCandidates[1 + i];
+    const bProvider = backupCandidate?.id ?? 'gemini';
+    const bModel = backupCandidate?.model ?? '';
+    if ('items' in r) {
+      registerResult(r, bProvider, bModel);
+    } else {
+      erroredProviders.push({
+        provider: bProvider,
+        model: bModel,
+        message: r.error.message,
+      });
     }
   }
 
@@ -487,9 +525,28 @@ async function generateWithFailover<T>(
         lastServerError = r.error;
       }
     }
+
+    // Build a diagnostic message listing every provider's outcome.
+    const diagParts: string[] = [];
+    if (emptyProviders.length > 0) {
+      diagParts.push(
+        `returned 0 questions: ${emptyProviders
+          .map((e) => `${e.provider} (${e.model})`)
+          .join(', ')}`,
+      );
+    }
+    if (erroredProviders.length > 0) {
+      diagParts.push(
+        `errored: ${erroredProviders
+          .map((e) => `${e.provider} (${e.model}): ${e.message}`)
+          .join('; ')}`,
+      );
+    }
+    const diag = diagParts.length > 0 ? ` (${diagParts.join('; ')})` : '';
+
     if (lastServerError) {
       const err = new ServerAIErrorImpl(
-        lastServerError.message || 'All AI providers failed or returned no questions.',
+        `All AI providers failed or returned no questions${diag}.`,
       );
       err.code = lastServerError.code;
       err.retryable = lastServerError.retryable;
@@ -497,7 +554,9 @@ async function generateWithFailover<T>(
       err.status = lastServerError.status;
       throw err;
     }
-    throw new Error('All AI providers failed or returned no questions.');
+    throw new Error(
+      `All AI providers failed or returned no questions${diag}.`,
+    );
   }
 
   // Merge round-robin across providers
@@ -519,6 +578,18 @@ async function generateWithFailover<T>(
         break;
       }
     }
+  }
+
+  // If every provider returned success but 0 items, surface a diagnostic
+  // instead of silently returning an empty result.
+  if (merged.length === 0 && emptyProviders.length > 0) {
+    const err = new Error(
+      `All providers returned success but 0 questions: ${emptyProviders
+        .map((e) => `${e.provider} (${e.model})`)
+        .join(', ')}. This usually means the model returned empty or
+        unparseable content; check the provider's API status and your prompt.`,
+    );
+    throw err;
   }
 
   return { items: merged, warnings };
