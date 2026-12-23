@@ -1711,6 +1711,7 @@ export async function generateTestWithAI(
     // the split and the standard path, so a provider that fails mid-way still
     // gets its missing questions filled by the others.
     let topUpRounds = 0;
+    let lastTopUpErr: Error | null = null;
     while (collected.length < totalCount && topUpRounds < 8) {
       topUpRounds += 1;
       const missing = totalCount - collected.length;
@@ -1768,6 +1769,7 @@ export async function generateTestWithAI(
         }
         collected = collected.concat(fresh);
         totalGenerated += fresh.length;
+        lastTopUpErr = null;
         allWarnings.push(
           ...result.warnings.map((w) => `[${bpSection.name}] ${w}`),
         );
@@ -1775,15 +1777,22 @@ export async function generateTestWithAI(
         if (options?.signal?.aborted) {
           throw new Error('Generation cancelled.');
         }
+        lastTopUpErr = err instanceof Error ? err : new Error('unknown error');
         allWarnings.push(
           `[${bpSection.name}] top-up round ${topUpRounds} failed: ${
-            err instanceof Error ? err.message : 'unknown error'
+            lastTopUpErr.message
           }`,
         );
       }
 
       // No forward progress -> stop retrying to avoid an infinite loop.
       if (collected.length === before) break;
+    }
+
+    // If all top-up rounds failed and we still have zero questions for this
+    // section, surface the last error instead of silently returning nothing.
+    if (collected.length === 0 && lastTopUpErr) {
+      throw lastTopUpErr;
     }
 
     if (collected.length < totalCount) {
@@ -1847,8 +1856,10 @@ export async function generateTestWithAI(
     });
   }
 
-  if (sections.length === 0) {
-    throw new Error('Blueprint has 0 questions across all sections.');
+  if (sections.length === 0 || totalGenerated === 0) {
+    throw new Error(
+      'No questions could be generated across all providers. Check your AI provider keys and try again.',
+    );
   }
 
   const totalTimeMinutes =
