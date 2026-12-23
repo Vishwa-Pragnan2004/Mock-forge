@@ -171,6 +171,23 @@ export function GenerationDashboard({
                 {a.model || '—'}
               </div>
 
+              {a.syllabus && (
+                <div className="mt-1 truncate text-[10px] text-slate-500">
+                  Syllabus: {a.syllabus}
+                </div>
+              )}
+
+              {a.questionTarget && (
+                <div className="mt-0.5 text-[10px] text-slate-500">
+                  Target: {a.questionTarget} Qs{' '}
+                  {a.questionTarget > 0 && (
+                    <span className="font-mono">
+                      ({Math.round((a.questionsProduced / a.questionTarget) * 100)}%)
+                    </span>
+                  )}
+                </div>
+              )}
+
               {/* Contribution bar */}
               <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
                 <div

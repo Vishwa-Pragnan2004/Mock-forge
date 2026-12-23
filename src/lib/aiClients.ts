@@ -761,7 +761,7 @@ async function generateForProvider(
         status: 'failed',
         produced: 0,
         note: 'Provider on cooldown (rate-limited or out of credits).',
-      }, opts.activityStore);
+      }, opts.activityStore, part, count);
       break;
     }
     const avoidStems = collected
@@ -801,7 +801,7 @@ async function generateForProvider(
       recordActivity(opts.onActivity, reply.provider, reply.model, {
         status: 'success',
         produced: 0,
-      }, opts.activityStore);
+      }, opts.activityStore, part, count);
       const parsed = parseAIQuestionsResponse(reply.text, scaledSection, targetSectionId);
       const tagged = parsed.questions.map((q) => ({
         ...q,
@@ -871,7 +871,7 @@ async function generateForProvider(
         status: 'failed',
         produced: 0,
         note: 'Provider on cooldown (rate-limited or out of credits).',
-      }, opts.activityStore);
+      }, opts.activityStore, part, count);
       break;
     }
     const before = collected.length;
@@ -882,7 +882,7 @@ async function generateForProvider(
       recordActivity(opts.onActivity, reply.provider, reply.model, {
         status: 'success',
         produced: 0,
-      }, opts.activityStore);
+      }, opts.activityStore, part, count);
       const parsed = parseAIQuestionsResponse(reply.text, { ...scaledSection, questionMix: topUpMix }, targetSectionId);
       const fresh = parsed.questions
         .filter((q) => !existingStems.has(q.prompt.slice(0, 90)))
@@ -985,8 +985,16 @@ async function generateSectionWithSplit(
     providerCounts.set(c.id, Math.max(1, share));
   }
 
-  for (const c of healthyCandidates) {
-    ensureActivity(opts.onActivity, c.id, c.model, opts.activityStore);
+  for (let i = 0; i < healthyCandidates.length; i++) {
+    const c = healthyCandidates[i];
+    ensureActivity(
+      opts.onActivity,
+      c.id,
+      c.model,
+      opts.activityStore,
+      plan[i] ?? section.syllabus,
+      providerCounts.get(c.id) ?? 1,
+    );
   }
 
   const perProviderResults = await Promise.all(
@@ -1038,6 +1046,8 @@ function ensureActivity(
   provider: AIProviderId,
   model: string,
   activityStore: Map<AIProviderId, ProviderActivityEntry>,
+  syllabus?: string,
+  questionTarget?: number,
 ): void {
   if (!emit) return;
   if (!activityStore.has(provider)) {
@@ -1049,6 +1059,8 @@ function ensureActivity(
       questionsProduced: 0,
       calls: 0,
       failures: 0,
+      syllabus,
+      questionTarget,
     });
     emit(Array.from(activityStore.values()));
   }
@@ -1068,6 +1080,8 @@ function recordActivity(
     note?: string;
   },
   activityStore: Map<AIProviderId, ProviderActivityEntry>,
+  syllabus?: string,
+  questionTarget?: number,
 ): void {
   if (!emit) return;
   const existing = activityStore.get(provider);
@@ -1079,6 +1093,8 @@ function recordActivity(
     questionsProduced: 0,
     calls: 0,
     failures: 0,
+    syllabus,
+    questionTarget,
   };
   entry.model = model || entry.model;
   entry.calls += 1;
@@ -1091,6 +1107,8 @@ function recordActivity(
     entry.status = 'success';
     entry.note = undefined;
   }
+  if (syllabus) entry.syllabus = syllabus;
+  if (questionTarget) entry.questionTarget = questionTarget;
   activityStore.set(provider, entry);
   emit(Array.from(activityStore.values()));
 }
@@ -1490,6 +1508,8 @@ export interface ProviderActivityEntry {
   calls: number;
   failures: number;
   note?: string;
+  syllabus?: string;
+  questionTarget?: number;
 }
 
 /**
