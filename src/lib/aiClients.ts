@@ -903,12 +903,39 @@ async function generateSectionWithSplit(
     opts,
   );
 
-  // +20% overage, distributed across providers (at least 1 each).
+  // +20% overage on total questions needed.
   const overageTotal = Math.ceil(totalCount * 1.2);
-  const perProvider = Math.max(
-    1,
-    Math.ceil(overageTotal / parts),
+
+  // Weighted distribution: heavy lifters (Gemini/Groq/etc., batch limit 15)
+  // get 2x the share of slackers (NVIDIA/OpenRouter, batch limit 1-2).
+  // Remainder is distributed to heavy lifters first so they stay saturated.
+  const heavyProviders = healthyCandidates.filter(
+    (c) => !LIMITED_BATCH_PROVIDERS.includes(c.id),
   );
+  const slackerProviders = healthyCandidates.filter((c) =>
+    LIMITED_BATCH_PROVIDERS.includes(c.id),
+  );
+
+  const HEAVY_WEIGHT = 2;
+  const SLACKER_WEIGHT = 1;
+  const totalWeight =
+    heavyProviders.length * HEAVY_WEIGHT +
+    slackerProviders.length * SLACKER_WEIGHT;
+  const sharePerWeight = Math.floor(overageTotal / totalWeight);
+  let remainder = overageTotal - sharePerWeight * totalWeight;
+
+  const providerCounts = new Map<AIProviderId, number>();
+
+  for (const c of heavyProviders) {
+    const share =
+      sharePerWeight * HEAVY_WEIGHT + (remainder-- > 0 ? 1 : 0);
+    providerCounts.set(c.id, Math.max(1, share));
+  }
+  for (const c of slackerProviders) {
+    const share =
+      sharePerWeight * SLACKER_WEIGHT + (remainder-- > 0 ? 1 : 0);
+    providerCounts.set(c.id, Math.max(1, share));
+  }
 
   for (const c of healthyCandidates) {
     ensureActivity(opts.onActivity, c.id, c.model, opts.activityStore);
@@ -922,7 +949,7 @@ async function generateSectionWithSplit(
         targetSectionId,
         c,
         plan[i] ?? section.syllabus,
-        perProvider,
+        providerCounts.get(c.id) ?? 1,
         opts,
       ),
     ),
