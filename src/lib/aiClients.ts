@@ -604,8 +604,9 @@ async function planSyllabusParts(
   const fallback = splitSyllabusFallback(section.syllabus, parts);
   if (parts <= 1) return fallback;
 
-  // Syllabus splitting priority: Gemini → Groq → Cloudflare → Cloudflare(retry) → OpenRouter → NVIDIA.
-  // Cloudflare appears twice so it gets one retry before falling to the slackers.
+  // Syllabus splitting priority: Gemini → Groq → Cloudflare → Cloudflare(retry)
+  // → OpenRouter → NVIDIA → Ollama → Custom. Cloudflare appears twice so it
+  // gets one retry before falling to the slackers.
   const SYLLABUS_SPLIT_PRIORITY: AIProviderId[] = [
     'gemini',
     'groq',
@@ -613,6 +614,8 @@ async function planSyllabusParts(
     'cloudflare',
     'openrouter',
     'nvidia',
+    'ollama',
+    'custom',
   ];
   const healthy = candidates.filter((c) => !isClientCircuitBroken(c.id, c.model));
   const orderedHealthy: ProviderCandidate[] = [];
@@ -622,6 +625,9 @@ async function planSyllabusParts(
   }
   for (const c of orderedHealthy) {
     try {
+      // Re-check circuit breaker before each attempt so a provider tripped
+      // on an earlier pass (e.g. first Cloudflare attempt) is not retried.
+      if (isClientCircuitBroken(c.id, c.model)) continue;
       const prompt = buildSyllabusSplitPrompt(
         blueprint.name,
         section.name,
@@ -766,7 +772,7 @@ async function generateForProvider(
       ? buildSimplePrompt(
           blueprint.name,
           scaledSection.name,
-          scaledSection.questionMix,
+          batch.mix,
           scaledSection.difficultyMix,
           {
             countOverride: batch.totalCount,
@@ -990,7 +996,7 @@ async function generateSectionWithSplit(
       // segments only) so small models aren't overwhelmed by large context.
       const slackerSyllabus = isSlacker
         ? (plan[i] ?? section.syllabus)
-            .split(/[;.\n]/)
+            .split(/;|\. (?=[A-Z])|\n/)
             .filter(Boolean)
             .slice(0, 2)
             .join('; ')

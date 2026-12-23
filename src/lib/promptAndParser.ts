@@ -189,8 +189,10 @@ export function buildSectionPrompt(
     ? `\nEXAM BEING PREPARED FOR: ${blueprint.examGoal.trim()}\nTailor the difficulty, style, and syllabus emphasis to match this exam's real pattern.`
     : '';
 
+  const topicWeightageLine = `\nTOPIC WEIGHTAGE INSTRUCTION:\nFollow the typical question blueprint for this exam. Certain topics historically or by exam rules carry specific weightage (more/fewer questions per topic). Distribute questions across syllabus topics according to their standard weightage in this exam pattern. Do not over-concentrate questions in any single topic unless the syllabus and exam pattern explicitly dictate it.`;
+
   return `You are an expert competitive exam paper setter for "${blueprint.name}".
-Generate ORIGINAL, exam-accurate questions for the section "${section.name}".${batchHeader}${examGoalLine}
+Generate ORIGINAL, exam-accurate questions for the section "${section.name}".${batchHeader}${examGoalLine}${topicWeightageLine}
 
 SECTION REQUIREMENTS:
 - Total Questions to Output: ${totalQuestions}
@@ -242,7 +244,7 @@ RETURN EXACTLY THIS JSON SHAPE:
 export function buildSimplePrompt(
   blueprintName: string,
   sectionName: string,
-  questionMix: { count: number }[],
+  questionMix: { count: number; type: string; positiveMarks: number; negativeMarks: number }[],
   difficultyMix: { easy: number; medium: number; hard: number },
   batchInfo?: { countOverride?: number; syllabusOverride?: string; focusNote?: string },
 ): string {
@@ -251,6 +253,19 @@ export function buildSimplePrompt(
   const focusLine = batchInfo?.focusNote?.trim()
     ? '\nCOVER ONLY THIS SUB-AREA: ' + batchInfo.focusNote.trim()
     : '';
+
+  const typeLines = questionMix
+    .filter((m) => m.count > 0)
+    .map((m) => {
+      const label =
+        m.type === 'single_mcq'
+          ? 'Single-Choice MCQ (4 options A-D, 1 correct)'
+          : m.type === 'multi_mcq'
+            ? 'Multi-Select MCQ (4 options A-D, 1 or more correct)'
+            : 'Numerical / TITA (no options, exact number answer)';
+      return '- "' + m.type + '" (' + label + '): ' + m.count + ' questions | +' + m.positiveMarks + ' / -' + m.negativeMarks;
+    })
+    .join('\n');
 
   const jsonExample = JSON.stringify({
     questions: [{
@@ -265,6 +280,10 @@ export function buildSimplePrompt(
         { id: 'D', text: '...' },
       ],
       correctOptions: ['A'],
+      numericalAnswer: null,
+      numericalTolerance: 0.01,
+      positiveMarks: 4,
+      negativeMarks: 1,
       explanation: 'Brief explanation',
     }],
   }, null, 2);
@@ -275,12 +294,15 @@ export function buildSimplePrompt(
     '',
     'SYLLABUS / TOPICS: ' + syllabusLine,
     'DIFFICULTY: Easy ' + difficultyMix.easy + '%, Medium ' + difficultyMix.medium + '%, Hard ' + difficultyMix.hard + '%',
+    'QUESTION TYPES & MARKING:',
+    typeLines || '- single_mcq: ' + totalQuestions + ' questions',
     '',
     'RULES:',
     '1. Each question must have: topic, difficulty, prompt, correct answer, and brief explanation.',
     '2. Use simple, clear language. Avoid overly complex or tricky questions.',
     '3. Output ONLY valid JSON with a "questions" array.',
     '4. For MCQs, provide exactly 4 options (A-D) and mark the correct one(s).',
+    '5. For numerical questions, provide numericalAnswer and numericalTolerance.',
     '',
     'RETURN THIS JSON SHAPE:',
     jsonExample,
