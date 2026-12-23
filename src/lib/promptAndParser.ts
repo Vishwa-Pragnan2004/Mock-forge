@@ -234,6 +234,60 @@ RETURN EXACTLY THIS JSON SHAPE:
 }`;
 }
 
+/**
+ * Simplified prompt for slackers (NVIDIA/OpenRouter). Shorter syllabus,
+ * fewer formatting rules, easier questions — matched to smaller models that
+ * struggle with complex JSON + LaTeX + large context.
+ */
+export function buildSimplePrompt(
+  blueprintName: string,
+  sectionName: string,
+  questionMix: { count: number }[],
+  difficultyMix: { easy: number; medium: number; hard: number },
+  batchInfo?: { countOverride?: number; syllabusOverride?: string; focusNote?: string },
+): string {
+  const totalQuestions = batchInfo?.countOverride ?? questionMix.reduce((s, m) => s + m.count, 0);
+  const syllabusLine = batchInfo?.syllabusOverride?.trim() || '';
+  const focusLine = batchInfo?.focusNote?.trim()
+    ? '\nCOVER ONLY THIS SUB-AREA: ' + batchInfo.focusNote.trim()
+    : '';
+
+  const jsonExample = JSON.stringify({
+    questions: [{
+      type: 'single_mcq',
+      topic: 'Topic Name',
+      difficulty: 'easy',
+      prompt: 'Question here?',
+      options: [
+        { id: 'A', text: '...' },
+        { id: 'B', text: '...' },
+        { id: 'C', text: '...' },
+        { id: 'D', text: '...' },
+      ],
+      correctOptions: ['A'],
+      explanation: 'Brief explanation',
+    }],
+  }, null, 2);
+
+  return [
+    'You are an exam question setter for "' + blueprintName + '".',
+    'Generate ' + totalQuestions + ' simple, clear questions for the section "' + sectionName + '".' + focusLine,
+    '',
+    'SYLLABUS / TOPICS: ' + syllabusLine,
+    'DIFFICULTY: Easy ' + difficultyMix.easy + '%, Medium ' + difficultyMix.medium + '%, Hard ' + difficultyMix.hard + '%',
+    '',
+    'RULES:',
+    '1. Each question must have: topic, difficulty, prompt, correct answer, and brief explanation.',
+    '2. Use simple, clear language. Avoid overly complex or tricky questions.',
+    '3. Output ONLY valid JSON with a "questions" array.',
+    '4. For MCQs, provide exactly 4 options (A-D) and mark the correct one(s).',
+    '',
+    'RETURN THIS JSON SHAPE:',
+    jsonExample,
+    '',
+  ].join('\n');
+}
+
 export interface ParsedSectionResult {
   questions: TestQuestion[];
   warnings: string[];

@@ -12,6 +12,7 @@ import type {
 import {
   buildPerformanceAnalysisPrompt,
   buildSectionPrompt,
+  buildSimplePrompt,
   buildSyllabusSplitPrompt,
   extractBalancedJson,
   getBlueprintTotalQuestions,
@@ -603,8 +604,23 @@ async function planSyllabusParts(
   const fallback = splitSyllabusFallback(section.syllabus, parts);
   if (parts <= 1) return fallback;
 
+  // Syllabus splitting priority: Gemini → Groq → Cloudflare → Cloudflare(retry) → OpenRouter → NVIDIA.
+  // Cloudflare appears twice so it gets one retry before falling to the slackers.
+  const SYLLABUS_SPLIT_PRIORITY: AIProviderId[] = [
+    'gemini',
+    'groq',
+    'cloudflare',
+    'cloudflare',
+    'openrouter',
+    'nvidia',
+  ];
   const healthy = candidates.filter((c) => !isClientCircuitBroken(c.id, c.model));
-  for (const c of healthy) {
+  const orderedHealthy: ProviderCandidate[] = [];
+  for (const id of SYLLABUS_SPLIT_PRIORITY) {
+    const match = healthy.find((c) => c.id === id);
+    if (match) orderedHealthy.push(match);
+  }
+  for (const c of orderedHealthy) {
     try {
       const prompt = buildSyllabusSplitPrompt(
         blueprint.name,
@@ -745,15 +761,28 @@ async function generateForProvider(
     const avoidStems = collected
       .slice(-20)
       .map((q) => `[${q.topic}] ${q.prompt.slice(0, 90)}`);
-    const prompt = buildSectionPrompt(blueprint, scaledSection, {
-      batchIndex: batch.batchIndex,
-      totalBatches: batch.totalBatches,
-      countOverride: batch.totalCount,
-      mixOverride: batch.mix,
-      avoidStems,
-      syllabusOverride: part,
-      focusNote: part,
-    });
+    const isSlacker = LIMITED_BATCH_PROVIDERS.includes(candidate.id);
+    const prompt = isSlacker
+      ? buildSimplePrompt(
+          blueprint.name,
+          scaledSection.name,
+          scaledSection.questionMix,
+          scaledSection.difficultyMix,
+          {
+            countOverride: batch.totalCount,
+            syllabusOverride: part,
+            focusNote: part,
+          },
+        )
+      : buildSectionPrompt(blueprint, scaledSection, {
+          batchIndex: batch.batchIndex,
+          totalBatches: batch.totalBatches,
+          countOverride: batch.totalCount,
+          mixOverride: batch.mix,
+          avoidStems,
+          syllabusOverride: part,
+          focusNote: part,
+        });
     await acquireCallSlot();
     try {
       opts.onPrompt?.(candidate.id, candidate.model, prompt);
@@ -808,15 +837,28 @@ async function generateForProvider(
     const topUpMix = scaleQuestionMix(baseMix, missing);
     const topUpTotal = topUpMix.reduce((s, m) => s + m.count, 0);
 
-    const topUpPrompt = buildSectionPrompt(blueprint, { ...scaledSection, questionMix: topUpMix }, {
-      batchIndex: 0,
-      totalBatches: 1,
-      countOverride: topUpTotal,
-      mixOverride: topUpMix,
-      avoidStems,
-      syllabusOverride: part,
-      focusNote: part,
-    });
+    const isSlacker = LIMITED_BATCH_PROVIDERS.includes(candidate.id);
+    const topUpPrompt = isSlacker
+      ? buildSimplePrompt(
+          blueprint.name,
+          scaledSection.name,
+          topUpMix,
+          scaledSection.difficultyMix,
+          {
+            countOverride: topUpTotal,
+            syllabusOverride: part,
+            focusNote: part,
+          },
+        )
+      : buildSectionPrompt(blueprint, { ...scaledSection, questionMix: topUpMix }, {
+          batchIndex: 0,
+          totalBatches: 1,
+          countOverride: topUpTotal,
+          mixOverride: topUpMix,
+          avoidStems,
+          syllabusOverride: part,
+          focusNote: part,
+        });
 
     if (isClientCircuitBroken(candidate.id, candidate.model)) {
       recordActivity(opts.onActivity, candidate.id, candidate.model, {
@@ -942,17 +984,27 @@ async function generateSectionWithSplit(
   }
 
   const perProviderResults = await Promise.all(
-    healthyCandidates.map((c, i) =>
-      generateForProvider(
+    healthyCandidates.map((c, i) => {
+      const isSlacker = LIMITED_BATCH_PROVIDERS.includes(c.id);
+      // Slackers get a simpler, shorter syllabus sub-area (first few
+      // segments only) so small models aren't overwhelmed by large context.
+      const slackerSyllabus = isSlacker
+        ? (plan[i] ?? section.syllabus)
+            .split(/[;.\n]/)
+            .filter(Boolean)
+            .slice(0, 2)
+            .join('; ')
+        : plan[i] ?? section.syllabus;
+      return generateForProvider(
         blueprint,
         section,
         targetSectionId,
         c,
-        plan[i] ?? section.syllabus,
+        slackerSyllabus,
         providerCounts.get(c.id) ?? 1,
         opts,
-      ),
-    ),
+      );
+    }),
   );
 
   // Pool -> dedup by stem. Keep the full overage; the caller marks the exact
