@@ -463,11 +463,10 @@ async function generateWithFailover<T>(
   const allResults: Array<{
     items: Array<{ item: T; provider: AIProviderId; model: string }>;
     warnings: string[];
-    provider: AIProviderId;
-    model: string;
   }> = [];
   const emptyProviders: Array<{ provider: AIProviderId; model: string }> = [];
   const erroredProviders: Array<{ provider: AIProviderId; model: string; message: string }> = [];
+  const silentFailures: Array<{ provider: AIProviderId; model: string }> = [];
 
   const registerResult = (
     r: RunOneResult | null,
@@ -478,7 +477,7 @@ async function generateWithFailover<T>(
       if (r.items.length === 0) {
         emptyProviders.push({ provider, model });
       } else {
-        allResults.push({ ...r, provider, model });
+        allResults.push(r);
         warnings.push(...r.warnings);
       }
     } else if (r && !('items' in r)) {
@@ -487,8 +486,10 @@ async function generateWithFailover<T>(
         model,
         message: r.error.message,
       });
+    } else {
+      // null return: non-ServerAIErrorImpl failure (network, fetch, parse, etc.)
+      silentFailures.push({ provider, model });
     }
-    // r is null: skip (already filtered out by callers)
   };
 
   const primaryProvider = primary.id;
@@ -498,19 +499,10 @@ async function generateWithFailover<T>(
 
   for (let i = 0; i < backupSettled.length; i++) {
     const r = backupSettled[i];
-    if (!r) continue;
     const backupCandidate = healthyCandidates[1 + i];
     const bProvider = backupCandidate?.id ?? 'gemini';
     const bModel = backupCandidate?.model ?? '';
-    if ('items' in r) {
-      registerResult(r, bProvider, bModel);
-    } else {
-      erroredProviders.push({
-        provider: bProvider,
-        model: bModel,
-        message: r.error.message,
-      });
-    }
+    registerResult(r, bProvider, bModel);
   }
 
   if (allResults.length === 0) {
@@ -540,6 +532,13 @@ async function generateWithFailover<T>(
         `errored: ${erroredProviders
           .map((e) => `${e.provider} (${e.model}): ${e.message}`)
           .join('; ')}`,
+      );
+    }
+    if (silentFailures.length > 0) {
+      diagParts.push(
+        `no response: ${silentFailures
+          .map((e) => `${e.provider} (${e.model})`)
+          .join(', ')}`,
       );
     }
     const diag = diagParts.length > 0 ? ` (${diagParts.join('; ')})` : '';
@@ -578,18 +577,6 @@ async function generateWithFailover<T>(
         break;
       }
     }
-  }
-
-  // If every provider returned success but 0 items, surface a diagnostic
-  // instead of silently returning an empty result.
-  if (merged.length === 0 && emptyProviders.length > 0) {
-    const err = new Error(
-      `All providers returned success but 0 questions: ${emptyProviders
-        .map((e) => `${e.provider} (${e.model})`)
-        .join(', ')}. This usually means the model returned empty or
-        unparseable content; check the provider's API status and your prompt.`,
-    );
-    throw err;
   }
 
   return { items: merged, warnings };
@@ -1862,8 +1849,13 @@ export async function generateTestWithAI(
 
     // If all top-up rounds failed and we still have zero questions for this
     // section, surface the last error instead of silently returning nothing.
-    if (collected.length === 0 && lastTopUpErr) {
-      throw lastTopUpErr;
+    if (collected.length === 0) {
+      if (lastTopUpErr) {
+        throw lastTopUpErr;
+      }
+      throw new Error(
+        `Section "${bpSection.name}": no questions could be generated across all providers.`,
+      );
     }
 
     if (collected.length < totalCount) {
