@@ -549,11 +549,10 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
           return { text, model };
         }
         if (lastModelErr) {
-          lastModelErr.status = lastModelErr.status ?? res.status;
           throw lastModelErr;
         }
-        const err = new Error('Gemini returned no response.');
-        err.status = res.status;
+        const err = new Error('Gemini returned no response (all models may be on cooldown).');
+        err.status = 429;
         throw err;
       }
 
@@ -811,11 +810,10 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
         return { text, model };
       }
       if (lastModelErr) {
-        lastModelErr.status = lastModelErr.status ?? res.status;
         throw lastModelErr;
       }
       const err = new Error('AI provider returned no response.');
-      err.status = res.status;
+      err.status = 502;
       throw err;
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error('AI request failed');
