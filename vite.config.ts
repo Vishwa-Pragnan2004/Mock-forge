@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
 import { createAIMiddleware } from './server/aiProxy.mjs';
 
+// Mounts the local AI proxy middleware for both dev and preview servers.
 function mockForgeApiPlugin(): Plugin {
   return {
     name: 'mockforge-ai-api',
