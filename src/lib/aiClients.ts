@@ -335,7 +335,7 @@ async function generateWithFailover<T>(
     throw new Error('No AI providers are configured.');
   }
 
-  // Filter out circuit-broken providers
+  // Filter out circuit-broken providers (rate-limited / out of credits / auth-failed)
   const healthyCandidates = candidates.filter(
     (c) => !isClientCircuitBroken(c.id, c.model),
   );
@@ -705,6 +705,10 @@ function getEffectiveBatchSize(
  * rounding remainder to the types with the largest fractional shares. Never
  * forces a minimum of 1 per type (so small targets don't over-request), and
  * the returned counts sum exactly to `targetCount`.
+ */
+/**
+ * Distributes any rounding remainder to types with largest fractional shares.
+ * Never forces a minimum of 1 per type so small targets don't over-request.
  */
 function scaleQuestionMix<T extends { count: number }>(
   mix: T[],
