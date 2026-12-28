@@ -337,11 +337,19 @@ async function generateWithFailover<T>(
 
   // Filter out circuit-broken providers (rate-limited / out of credits / auth-failed)
   const healthyCandidates = candidates.filter(
-    (c) => !isClientCircuitBroken(c.id, c.model),
+    (c) =>
+      !isClientCircuitBroken(c.id, c.model, c.override?.apiKey ?? '', c.override?.baseUrl ?? ''),
   );
   if (healthyCandidates.length === 0) {
     for (const c of candidates) {
-      if (isClientCircuitBroken(c.id, c.model)) {
+      if (
+        isClientCircuitBroken(
+          c.id,
+          c.model,
+          c.override?.apiKey ?? '',
+          c.override?.baseUrl ?? '',
+        )
+      ) {
         recordActivity(opts.onActivity, c.id, c.model, {
           status: 'failed',
           produced: 0,
@@ -371,10 +379,13 @@ async function generateWithFailover<T>(
     if (opts.signal?.aborted) throw new Error('Generation cancelled.');
     try {
       await acquireCallSlot();
+      // Re-check after waking from the queue: an abort that landed while
+      // queued must not count as a provider failure.
+      if (opts.signal?.aborted) throw new Error('Generation cancelled.');
       try {
         opts.onPrompt?.(candidate.id, candidate.model, prompt);
         // Cap the requested count for limited-batch providers (NVIDIA/OpenRouter)
-        // so heavy lifters (Gemini/Groq/OpenRouter-free) aren't capped by them.
+        // so heavy lifters (Gemini/Groq) aren't capped by them.
         let cappedPrompt = prompt;
         if (difficultyMix) {
           const maxForCandidate = getMaxBatchSize(candidate.id, difficultyMix);
@@ -402,6 +413,9 @@ async function generateWithFailover<T>(
         releaseCallSlot();
       }
     } catch (err) {
+      // A client abort is user cancellation, not a provider failure — never
+      // trip the circuit breaker for it.
+      if (opts.signal?.aborted) throw err;
       // Trust the error code/classification sent by the server (set in
       // callServerAIRaw from data.code / data.retryable / data.retryAfterMs).
       // Only fall back to client-side string matching if the server didn't
@@ -410,7 +424,14 @@ async function generateWithFailover<T>(
       let classified = serverErr?.code && serverErr.code !== 'UNKNOWN'
         ? { code: serverErr.code, retryable: serverErr.retryable ?? false, retryAfterMs: serverErr.retryAfterMs }
         : classifyClientError(err);
-      tripClientCircuit(candidate.id, candidate.model, classified.code, classified.retryAfterMs);
+      tripClientCircuit(
+        candidate.id,
+        candidate.model,
+        classified.code,
+        classified.retryAfterMs,
+        candidate.override?.apiKey ?? '',
+        candidate.override?.baseUrl ?? '',
+      );
       const msg = err instanceof Error ? err.message : 'AI request failed';
       recordActivity(opts.onActivity, candidate.id, candidate.model, {
         status: 'failed', produced: 0, note: msg,
@@ -430,7 +451,7 @@ async function generateWithFailover<T>(
     | { error: ServerAIError; provider: AIProviderId; model: string }
     | null;
 
-  const HEDGE_DELAY_MS = 3000;
+  const HEDGE_DELAY_MS = 8000;
 
   // Primary provider: start immediately.
   const primary = healthyCandidates[0];
@@ -604,20 +625,27 @@ async function planSyllabusParts(
   const fallback = splitSyllabusFallback(section.syllabus, parts);
   if (parts <= 1) return fallback;
 
-  // Syllabus splitting priority: Gemini → Groq → Cloudflare → Cloudflare(retry)
-  // → OpenRouter → NVIDIA → Ollama → Custom. Cloudflare appears twice so it
-  // gets one retry before falling to the slackers.
+  // Syllabus splitting priority: Gemini → Groq → Cloudflare → OpenRouter →
+  // NVIDIA → Ollama → Custom. Cloudflare appears once; the caller's retry loop
+  // handles transient failures without a stale circuit-breaker re-blocking it.
   const SYLLABUS_SPLIT_PRIORITY: AIProviderId[] = [
     'gemini',
     'groq',
-    'cloudflare',
     'cloudflare',
     'openrouter',
     'nvidia',
     'ollama',
     'custom',
   ];
-  const healthy = candidates.filter((c) => !isClientCircuitBroken(c.id, c.model));
+  const healthy = candidates.filter(
+    (c) =>
+      !isClientCircuitBroken(
+        c.id,
+        c.model,
+        c.override?.apiKey ?? '',
+        c.override?.baseUrl ?? '',
+      ),
+  );
   const orderedHealthy: ProviderCandidate[] = [];
   for (const id of SYLLABUS_SPLIT_PRIORITY) {
     const match = healthy.find((c) => c.id === id);
@@ -627,7 +655,15 @@ async function planSyllabusParts(
     try {
       // Re-check circuit breaker before each attempt so a provider tripped
       // on an earlier pass (e.g. first Cloudflare attempt) is not retried.
-      if (isClientCircuitBroken(c.id, c.model)) continue;
+      if (
+        isClientCircuitBroken(
+          c.id,
+          c.model,
+          c.override?.apiKey ?? '',
+          c.override?.baseUrl ?? '',
+        )
+      )
+        continue;
       const prompt = buildSyllabusSplitPrompt(
         blueprint.name,
         section.name,
@@ -647,8 +683,21 @@ async function planSyllabusParts(
       // Partial planner output: keep parsed parts, fill the rest from fallback.
       return Array.from({ length: parts }, (_, i) => parsed[i] ?? fallback[i]);
     } catch (err) {
-      const classified = classifyClientError(err);
-      tripClientCircuit(c.id, c.model, classified.code, classified.retryAfterMs);
+      // User cancellation is not a provider failure — don't trip the circuit.
+      if (opts.signal?.aborted) throw err;
+      // Trust the structured error code/classification sent by the server.
+      const serverErr = err as { code?: string; retryable?: boolean; retryAfterMs?: number } | undefined;
+      let classified = serverErr?.code && serverErr.code !== 'UNKNOWN'
+        ? { code: serverErr.code, retryable: serverErr.retryable ?? false, retryAfterMs: serverErr.retryAfterMs }
+        : classifyClientError(err);
+      tripClientCircuit(
+        c.id,
+        c.model,
+        classified.code,
+        classified.retryAfterMs,
+        c.override?.apiKey ?? '',
+        c.override?.baseUrl ?? '',
+      );
     }
   }
   return fallback;
@@ -688,7 +737,7 @@ function getMaxBatchSize(
 }
 
 /** Returns the effective max batch size across all candidates, so heavy lifters
- * (Gemini/Groq/OpenRouter-free) are not capped by NVIDIA/OpenRouter's small
+ * (Gemini/Groq) are not capped by NVIDIA/OpenRouter's small batch limits.
  * batch limits. Each candidate's actual request count is capped individually
  * inside generateWithFailover's runOne. */
 function getEffectiveBatchSize(
@@ -760,7 +809,14 @@ async function generateForProvider(
 
   for (const batch of batches) {
     if (opts.signal?.aborted) throw new Error('Generation cancelled.');
-    if (isClientCircuitBroken(candidate.id, candidate.model)) {
+    if (
+      isClientCircuitBroken(
+        candidate.id,
+        candidate.model,
+        candidate.override?.apiKey ?? '',
+        candidate.override?.baseUrl ?? '',
+      )
+    ) {
       recordActivity(opts.onActivity, candidate.id, candidate.model, {
         status: 'failed',
         produced: 0,
@@ -802,10 +858,6 @@ async function generateForProvider(
         true,
         opts.signal,
       );
-      recordActivity(opts.onActivity, reply.provider, reply.model, {
-        status: 'success',
-        produced: 0,
-      }, opts.activityStore, part, count);
       const parsed = parseAIQuestionsResponse(reply.text, scaledSection, targetSectionId);
       const tagged = parsed.questions.map((q) => ({
         ...q,
@@ -814,17 +866,36 @@ async function generateForProvider(
       }));
       creditQuestions(opts.onActivity, reply.provider, reply.model, tagged.length, opts.activityStore);
       collected.push(...tagged);
+      recordActivity(opts.onActivity, reply.provider, reply.model, {
+        status: 'success',
+        produced: 0,
+      }, opts.activityStore, part, count);
     } catch (err) {
       if (opts.signal?.aborted) {
         throw new Error('Generation cancelled.');
       }
-      const classified = classifyClientError(err);
-      tripClientCircuit(candidate.id, candidate.model, classified.code, classified.retryAfterMs);
+      // Only real server/provider errors trip the circuit breaker. A bad-JSON
+      // parse failure is recorded as a single failed call (no double-count,
+      // no circuit trip) so remaining batches for the provider aren't killed.
+      if (err instanceof ServerAIErrorImpl) {
+        const serverErr = err as { code?: string; retryable?: boolean; retryAfterMs?: number };
+        let classified = serverErr?.code && serverErr.code !== 'UNKNOWN'
+          ? { code: serverErr.code, retryable: serverErr.retryable ?? false, retryAfterMs: serverErr.retryAfterMs }
+          : classifyClientError(err);
+        tripClientCircuit(
+          candidate.id,
+          candidate.model,
+          classified.code,
+          classified.retryAfterMs,
+          candidate.override?.apiKey ?? '',
+          candidate.override?.baseUrl ?? '',
+        );
+      }
       recordActivity(opts.onActivity, candidate.id, candidate.model, {
         status: 'failed',
         produced: 0,
         note: err instanceof Error ? err.message : 'AI request failed',
-      }, opts.activityStore);
+      }, opts.activityStore, part, count);
     } finally {
       releaseCallSlot();
     }
@@ -870,7 +941,14 @@ async function generateForProvider(
           focusNote: part,
         });
 
-    if (isClientCircuitBroken(candidate.id, candidate.model)) {
+    if (
+      isClientCircuitBroken(
+        candidate.id,
+        candidate.model,
+        candidate.override?.apiKey ?? '',
+        candidate.override?.baseUrl ?? '',
+      )
+    ) {
       recordActivity(opts.onActivity, candidate.id, candidate.model, {
         status: 'failed',
         produced: 0,
@@ -897,14 +975,27 @@ async function generateForProvider(
       if (opts.signal?.aborted) {
         throw new Error('Generation cancelled.');
       }
-      const classified = classifyClientError(err);
-      tripClientCircuit(candidate.id, candidate.model, classified.code, classified.retryAfterMs);
+      // Only real server/provider errors trip the circuit breaker. A bad-JSON
+      // parse failure is recorded as a single failed call without circuit-brokering.
+      if (err instanceof ServerAIErrorImpl) {
+        const serverErr = err as { code?: string; retryable?: boolean; retryAfterMs?: number };
+        let classified = serverErr?.code && serverErr.code !== 'UNKNOWN'
+          ? { code: serverErr.code, retryable: serverErr.retryable ?? false, retryAfterMs: serverErr.retryAfterMs }
+          : classifyClientError(err);
+        tripClientCircuit(
+          candidate.id,
+          candidate.model,
+          classified.code,
+          classified.retryAfterMs,
+          candidate.override?.apiKey ?? '',
+          candidate.override?.baseUrl ?? '',
+        );
+      }
       recordActivity(opts.onActivity, candidate.id, candidate.model, {
         status: 'failed',
         produced: 0,
         note: err instanceof Error ? err.message : 'AI request failed',
       }, opts.activityStore);
-      break;
     } finally {
       releaseCallSlot();
     }
@@ -931,11 +1022,19 @@ async function generateSectionWithSplit(
 ): Promise<TestQuestion[]> {
   // Filter out circuit-broken providers so we don't waste time on dead ones.
   const healthyCandidates = candidates.filter(
-    (c) => !isClientCircuitBroken(c.id, c.model),
+    (c) =>
+      !isClientCircuitBroken(c.id, c.model, c.override?.apiKey ?? '', c.override?.baseUrl ?? ''),
   );
   if (healthyCandidates.length === 0) {
     for (const c of candidates) {
-      if (isClientCircuitBroken(c.id, c.model)) {
+      if (
+        isClientCircuitBroken(
+          c.id,
+          c.model,
+          c.override?.apiKey ?? '',
+          c.override?.baseUrl ?? '',
+        )
+      ) {
         recordActivity(opts.onActivity, c.id, c.model, {
           status: 'failed',
           produced: 0,
@@ -1118,14 +1217,36 @@ function recordActivity(
 }
 
 /**
- * Client-side circuit breaker: (provider, model) -> { cooldownUntilMs }.
- * Skips providers that the server flagged as rate-limited, out of credits,
- * or auth-failed so subsequent batches don't waste time on dead providers.
+ * Client-side circuit breaker: (provider, model, keyHash, baseUrlHash) ->
+ * { cooldownUntilMs }. Keyed by apiKey (and baseUrl for custom endpoints) so a
+ * freshly pasted key clears stale cooldowns without a page reload.
  */
 const clientCircuitBreaker = new Map<string, { cooldownUntilMs: number }>();
 
-function isClientCircuitBroken(provider: string, model: string): boolean {
-  const key = `${provider}:${model}`;
+function shortHash(str: string): string {
+  let h = 0;
+  for (let i = 0; i < str.length; i++) {
+    h = ((h << 5) - h + str.charCodeAt(i)) | 0;
+  }
+  return Math.abs(h).toString(36).slice(0, 6);
+}
+
+function circuitClientKey(
+  provider: string,
+  model: string,
+  apiKey: string,
+  baseUrl: string,
+): string {
+  return `${provider}:${model}:${shortHash(apiKey || '')}:${shortHash(baseUrl || '')}`;
+}
+
+function isClientCircuitBroken(
+  provider: string,
+  model: string,
+  apiKey: string,
+  baseUrl: string,
+): boolean {
+  const key = circuitClientKey(provider, model, apiKey, baseUrl);
   const entry = clientCircuitBreaker.get(key);
   if (!entry) return false;
   if (Date.now() > entry.cooldownUntilMs) {
@@ -1140,8 +1261,10 @@ function tripClientCircuit(
   model: string,
   code: string,
   retryAfterMs?: number,
+  apiKey?: string,
+  baseUrl?: string,
 ): void {
-  const key = `${provider}:${model}`;
+  const key = circuitClientKey(provider, model, apiKey ?? '', baseUrl ?? '');
   let cooldownMs = 30000;
   if (code === 'NO_CREDITS' || code === 'AUTH_ERROR') cooldownMs = 300000;
   else if (code === 'RATE_LIMITED') cooldownMs = retryAfterMs ?? 60000;
@@ -1186,18 +1309,22 @@ function classifyClientError(err: unknown): {
   retryAfterMs?: number;
 } {
   if (err instanceof Error) {
-    // Try to parse structured error from message if it contains JSON
-    try {
-      const parsed = JSON.parse(err.message);
-      if (parsed.code) {
-        return {
-          code: parsed.code,
-          retryable: parsed.retryable !== false,
-          retryAfterMs: parsed.retryAfterMs,
-        };
-      }
-    } catch {
-      // Not JSON, fall through to string matching
+    // Trust the structured error code/classification sent by the server
+    // (callServerAIRaw populates code / retryable / retryAfterMs / status from
+    // the response body). Only fall back to string matching when the server
+    // didn't provide a structured code.
+    const serverErr = err as {
+      code?: string;
+      retryable?: boolean;
+      retryAfterMs?: number;
+      status?: number;
+    };
+    if (serverErr.code && serverErr.code !== 'UNKNOWN') {
+      return {
+        code: serverErr.code,
+        retryable: serverErr.retryable ?? false,
+        retryAfterMs: serverErr.retryAfterMs,
+      };
     }
     const msg = err.message.toLowerCase();
     if (/insufficient credits|no credits/i.test(msg))
@@ -1206,12 +1333,16 @@ function classifyClientError(err: unknown): {
       return { code: 'AUTH_ERROR', retryable: false };
     if (/rate.?limit|high demand|overloaded/i.test(msg))
       return { code: 'RATE_LIMITED', retryable: true };
-    if (/not found|retired|deprecated/i.test(msg))
+    // Require "model" in the message so "account not found" / generic 404s
+    // don't false-positive into a 24-hour MODEL_RETIRED cooldown.
+    if (/model\b.*\b(not found|retired|deprecated)\b/i.test(msg))
       return { code: 'MODEL_RETIRED', retryable: false };
     if (/bad request|unsupported|invalid parameter/i.test(msg))
       return { code: 'UNSUPPORTED_PARAM', retryable: false };
-    if (/timeout|fetch|ECONNREFUSED|ECONNRESET/i.test(msg))
+    if (/timeout|timed out|deadline|ECONNREFUSED|ECONNRESET|ENOTFOUND/i.test(msg))
       return { code: 'TIMEOUT', retryable: true };
+    if (/network|connection|fetch failed/i.test(msg))
+      return { code: 'NETWORK', retryable: true };
   }
   return { code: 'UNKNOWN', retryable: false };
 }
@@ -1429,7 +1560,15 @@ ${JSON.stringify(itemsForCheck)}`;
         const ap = allowedProviders?.filter(Boolean);
         return !ap || ap.length === 0 || ap.includes(c.id);
       })
-      .filter((c: ProviderCandidate) => !isClientCircuitBroken(c.id, c.model));
+      .filter(
+        (c: ProviderCandidate) =>
+          !isClientCircuitBroken(
+            c.id,
+            c.model,
+            c.override?.apiKey ?? '',
+            c.override?.baseUrl ?? '',
+          ),
+      );
     if (healthy.length === 0) continue;
 
     for (const c of healthy) {
@@ -1478,8 +1617,21 @@ ${JSON.stringify(itemsForCheck)}`;
         });
         break;
       } catch (err) {
-        const classified = classifyClientError(err);
-        tripClientCircuit(c.id, c.model, classified.code, classified.retryAfterMs);
+        // User cancellation is not a provider failure — don't trip the circuit.
+        if (signal?.aborted) throw err;
+        // Trust the structured error code/classification sent by the server.
+        const serverErr = err as { code?: string; retryable?: boolean; retryAfterMs?: number } | undefined;
+        let classified = serverErr?.code && serverErr.code !== 'UNKNOWN'
+          ? { code: serverErr.code, retryable: serverErr.retryable ?? false, retryAfterMs: serverErr.retryAfterMs }
+          : classifyClientError(err);
+        tripClientCircuit(
+          c.id,
+          c.model,
+          classified.code,
+          classified.retryAfterMs,
+          c.override?.apiKey ?? '',
+          c.override?.baseUrl ?? '',
+        );
       }
     }
     // Verification is best-effort; if all providers failed, keep questions intact
@@ -1562,6 +1714,7 @@ export async function topUpTestQuestions(
     if (have >= target) return sec;
 
     let collected = [...sec.questions];
+    const addedIds: string[] = [];
     let topUpRounds = 0;
     while (collected.length < target && topUpRounds < 6) {
       topUpRounds += 1;
@@ -1619,6 +1772,7 @@ export async function topUpTestQuestions(
             creditQuestions(options?.onActivity, pid, info.model, info.count, activityStore);
           }
           collected = collected.concat(fresh);
+          addedIds.push(...fresh.map((q) => q.id));
           warnings.push(
             ...result.warnings.map((w) => `[${bpSection.name}] ${w}`),
           );
@@ -1645,7 +1799,11 @@ export async function topUpTestQuestions(
         `[${bpSection.name}] only ${collected.length}/${target} questions available after top-up.`,
       );
     }
-    return { ...sec, questions: collected };
+    return {
+      ...sec,
+      questions: collected,
+      testQuestionIds: [...(sec.testQuestionIds ?? []), ...addedIds],
+    };
     }),
   );
 

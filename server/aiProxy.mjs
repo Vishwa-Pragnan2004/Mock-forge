@@ -127,9 +127,11 @@ export function resolveServerProvider(env, override) {
     if (override.useEnvKey) {
       // Explicit request to use the server-side .env key for a specific provider
       // (used by client-side failover when the browser has no key of its own).
+      // The model always comes from server .env (GEMINI_MODEL, etc.); the
+      // browser's model preference is ignored so env MODEL settings take effect.
       const configured = detectConfiguredProviders(env);
       if (configured.includes(p)) {
-        return buildEnvProviderConfig(env, p, configured, override.model);
+        return buildEnvProviderConfig(env, p, configured);
       }
       throw new Error(
         `${PROVIDER_LABELS[p] || p} is not configured in server .env. ` +
@@ -319,8 +321,10 @@ export const UpstreamErrorCode = {
 /**
  * Classify an upstream AI error into an explicit category so the caller can
  * decide whether to retry, circuit-break, or fail fast.
+ * `headers` (optional) lets us honor the real HTTP `Retry-After` response
+ * header instead of guessing from the body.
  */
-export function classifyUpstreamError(status, message) {
+export function classifyUpstreamError(status, message, headers) {
   const msg = (message || '').toLowerCase();
 
   // 402 Insufficient Credits — OpenRouter-specific credits error
@@ -335,13 +339,24 @@ export function classifyUpstreamError(status, message) {
   ) {
     return { code: UpstreamErrorCode.AUTH_ERROR, retryable: false };
   }
-  // 429/503 Rate limited
+  // 429/503 Rate limited — honor the real Retry-After header when present.
   if (status === 429 || status === 503 || /rate.?limit|high demand|overloaded/i.test(msg)) {
-    const retryAfter = msg.match(/retry.?after.?(\d+)/i);
+    const headerRetryAfter = headers && (headers['retry-after'] || headers['Retry-After']);
+    const bodyRetryAfter = msg.match(/retry.?after.?(\d+)/i);
+    const retryAfterRaw = headerRetryAfter ?? bodyRetryAfter?.[1];
+    let retryAfterMs = undefined;
+    if (retryAfterRaw != null) {
+      retryAfterMs = parseInt(String(retryAfterRaw), 10) * 1000;
+      if (!Number.isFinite(retryAfterMs) || retryAfterMs < 0) retryAfterMs = undefined;
+      else {
+        // Clamp so a bogus header can't slam instantly (0ms) or delay for hours.
+        retryAfterMs = Math.min(Math.max(retryAfterMs, 1000), 3600000);
+      }
+    }
     return {
       code: UpstreamErrorCode.RATE_LIMITED,
       retryable: true,
-      retryAfterMs: retryAfter ? parseInt(retryAfter[1], 10) * 1000 : undefined,
+      retryAfterMs,
     };
   }
   // 404/410 Model retired — require "model" in message so "account not found"
@@ -349,7 +364,10 @@ export function classifyUpstreamError(status, message) {
   if ((status === 404 || status === 410) && /model/i.test(msg)) {
     return { code: UpstreamErrorCode.MODEL_RETIRED, retryable: false };
   }
-  if (/model.*(not found|retired|deprecated|unsupported)/i.test(msg)) {
+  // Message-based model not found / retired / deprecated. "unsupported" is
+  // deliberately excluded here so "unsupported param response_format" lands on
+  // UNSUPPORTED_PARAM (5min cooldown) instead of MODEL_RETIRED (24h).
+  if (/model\b.*\b(not found|retired|deprecated)\b/i.test(msg)) {
     return { code: UpstreamErrorCode.MODEL_RETIRED, retryable: false };
   }
   // 400 Bad request (unsupported param etc.) — message-based only; bare
@@ -508,36 +526,32 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             const classified = classifyUpstreamError(
               res.status,
               data?.error?.message || `Gemini API error (${res.status})`,
+              res.headers,
             );
-
-            if (classified.code === UpstreamErrorCode.RATE_LIMITED || classified.code === UpstreamErrorCode.TIMEOUT) {
-              lastModelErr = new Error(
-                data?.error?.message || `Gemini API error (${res.status})`,
-              );
-              lastModelErr.status = res.status;
+            lastModelErr = new Error(
+              data?.error?.message || `Gemini API error (${res.status})`,
+            );
+            lastModelErr.status = res.status;
+            // Any retryable error (RATE_LIMITED / TIMEOUT / NETWORK) tries the
+            // next Gemini model instead of falling through to "empty response".
+            if (classified.retryable) {
               tripCircuit('gemini', model, config.apiKey, classified.code, classified.retryAfterMs);
               continue;
             }
-            if (!classified.retryable) {
-              tripCircuit('gemini', model, config.apiKey, classified.code);
-              // Only AUTH_ERROR / NO_CREDITS abort the model fallback loop.
-              // MODEL_RETIRED and UNSUPPORTED_PARAM try the next Gemini model.
-              if (
-                classified.code === UpstreamErrorCode.AUTH_ERROR ||
-                classified.code === UpstreamErrorCode.NO_CREDITS
-              ) {
-                const err = new Error(
-                  data?.error?.message || `Gemini API error (${res.status})`,
-                );
-                err.status = res.status;
-                throw err;
-              }
-              lastModelErr = new Error(
+            tripCircuit('gemini', model, config.apiKey, classified.code);
+            // Only AUTH_ERROR / NO_CREDITS abort the model fallback loop.
+            // MODEL_RETIRED and UNSUPPORTED_PARAM try the next Gemini model.
+            if (
+              classified.code === UpstreamErrorCode.AUTH_ERROR ||
+              classified.code === UpstreamErrorCode.NO_CREDITS
+            ) {
+              const err = new Error(
                 data?.error?.message || `Gemini API error (${res.status})`,
               );
-              lastModelErr.status = res.status;
-              continue;
+              err.status = res.status;
+              throw err;
             }
+            continue;
           }
           const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
           if (!text) {
@@ -607,7 +621,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
         }
         if (!res.ok) {
           const cfMsg = data?.errors?.[0]?.message || data?.error?.message || '';
-          const classified = classifyUpstreamError(res.status, cfMsg);
+          const classified = classifyUpstreamError(res.status, cfMsg, res.headers);
           const err = new Error(
             cfMsg
               ? `Cloudflare Workers AI error (${res.status}): ${cfMsg}`
@@ -743,7 +757,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             const data2 = await res2.json().catch(() => ({}));
             if (!res2.ok) {
               const msg2 = data2?.error?.message || `${config.providerLabel} error (${res2.status})`;
-              const classified = classifyUpstreamError(res2.status, msg2);
+              const classified = classifyUpstreamError(res2.status, msg2, res2.headers);
               tripCircuit('nvidia', model, config.apiKey, classified.code, classified.retryAfterMs);
               const err2 = new Error(msg2);
               err2.status = res2.status;
@@ -765,17 +779,17 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             data?.error?.message || `${config.providerLabel} error (${res.status})`,
           );
           err.status = res.status;
-          tripCircuit(config.provider, model, config.apiKey, UpstreamErrorCode.RATE_LIMITED);
           if (fallbackModels.length > 0) continue;
           if (attempt < maxAttempts - 1) {
             await sleep(1500 * (attempt + 1));
             continue;
           }
+          tripCircuit(config.provider, model, config.apiKey, UpstreamErrorCode.RATE_LIMITED);
           throw err;
         }
         if (!res.ok) {
           const msg = data?.error?.message || `${config.providerLabel} error (${res.status})`;
-          const classified = classifyUpstreamError(res.status, msg);
+          const classified = classifyUpstreamError(res.status, msg, res.headers);
           if (config.provider === 'openrouter' && res.status === 401) {
             tripCircuit('openrouter', model, config.apiKey, classified.code);
             const err = new Error(
@@ -784,7 +798,6 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             err.status = res.status;
             throw err;
           }
-          tripCircuit(config.provider, model, config.apiKey, classified.code, classified.retryAfterMs);
           lastModelErr = new Error(msg);
           lastModelErr.status = res.status;
           // Only AUTH_ERROR and NO_CREDITS abort the fallback loop. MODEL_RETIRED
@@ -796,6 +809,11 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             throw lastModelErr;
           }
           if (fallbackModels.length > 0) continue;
+          if (attempt < maxAttempts - 1) {
+            await sleep(1500 * (attempt + 1));
+            continue;
+          }
+          tripCircuit(config.provider, model, config.apiKey, classified.code, classified.retryAfterMs);
           throw lastModelErr;
         }
         const text = data?.choices?.[0]?.message?.content;
@@ -823,7 +841,19 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
       }
       // Retry only transient errors: RATE_LIMITED, TIMEOUT, NETWORK.
       // AUTH_ERROR, NO_CREDITS, MODEL_RETIRED, UNSUPPORTED_PARAM are NOT retried.
-      const classified = classifyUpstreamError(lastErr.status ?? null, lastErr.message);
+      // Preserve an already-structured classification (e.g. deadline-exceeded
+      // with retryable: false) instead of re-classifying from the message,
+      // which would wrongly mark "deadline exceeded" as retryable.
+      let classified;
+      if (lastErr.code && lastErr.retryable !== undefined) {
+        classified = {
+          code: lastErr.code,
+          retryable: lastErr.retryable,
+          retryAfterMs: lastErr.retryAfterMs,
+        };
+      } else {
+        classified = classifyUpstreamError(lastErr.status ?? null, lastErr.message);
+      }
       if (
         attempt < maxAttempts - 1 &&
         classified.retryable
@@ -943,17 +973,16 @@ export function createAIMiddleware(rootDir = process.cwd()) {
       try {
         const body = await readJsonBody(req);
         const override = body.providerOverride || null;
-        // Prefer server .env when configured unless the user specifically passes an override
+        // An explicit client API key is a full override (no server failover).
+        // useEnvKey / keyless providers use server .env for a specific provider,
+        // so server-side failover stays enabled for them.
         const serverResolved = resolveServerProvider(env, null);
-        const hasOverride =
-          override &&
-          (override.apiKey ||
-            override.useEnvKey ||
-            override.provider === 'ollama' ||
-            override.provider === 'custom');
-        const resolved = hasOverride
+        const hasExplicitKey = override && Boolean(override.apiKey?.trim());
+        const wantsEnvKey = override && Boolean(override.useEnvKey);
+        const resolved = (hasExplicitKey || wantsEnvKey)
           ? resolveServerProvider(env, override)
           : serverResolved;
+        const allowFallback = !hasExplicitKey;
 
         const prompt =
           pathname === '/api/test-connection'
@@ -964,13 +993,19 @@ export function createAIMiddleware(rootDir = process.cwd()) {
           return sendJson(res, 400, { ok: false, error: 'Prompt is required.' });
         }
 
+        // Node http.IncomingMessage has no .signal. Abort upstream fetches when
+        // the client disconnects (res 'close') so retries/fallbacks don't run
+        // in the background after Stop Generation.
+        const abortController = new AbortController();
+        res.on('close', () => abortController.abort());
+
         const { text, resolved: usedProvider } = await callWithEnvFallback(
           env,
           resolved,
           prompt,
           body.expectJson !== false,
-          req.signal ?? undefined,
-          !hasOverride,
+          abortController.signal,
+          allowFallback,
           // Single per-request deadline budget: 240s leaves 60s buffer under
           // Vercel's 300s serverless limit so retries/fallbacks can't overrun.
           Date.now() + 240000,
