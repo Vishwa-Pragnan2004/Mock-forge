@@ -341,12 +341,20 @@ export function classifyUpstreamError(status, message, headers) {
   }
   // 429/503 Rate limited — honor the real Retry-After header when present.
   if (status === 429 || status === 503 || /rate.?limit|high demand|overloaded/i.test(msg)) {
-    const headerRetryAfter = headers && (headers['retry-after'] || headers['Retry-After']);
+    const headerRetryAfter =
+      headers && typeof headers.get === 'function'
+        ? headers.get('retry-after')
+        : headers && (headers['retry-after'] || headers['Retry-After']);
     const bodyRetryAfter = msg.match(/retry.?after.?(\d+)/i);
     const retryAfterRaw = headerRetryAfter ?? bodyRetryAfter?.[1];
     let retryAfterMs = undefined;
     if (retryAfterRaw != null) {
-      retryAfterMs = parseInt(String(retryAfterRaw), 10) * 1000;
+      const seconds = parseInt(String(retryAfterRaw), 10);
+      if (Number.isFinite(seconds)) {
+        retryAfterMs = seconds * 1000;
+      } else {
+        retryAfterMs = Date.parse(String(retryAfterRaw)) - Date.now();
+      }
       if (!Number.isFinite(retryAfterMs) || retryAfterMs < 0) retryAfterMs = undefined;
       else {
         // Clamp so a bogus header can't slam instantly (0ms) or delay for hours.
@@ -979,10 +987,12 @@ export function createAIMiddleware(rootDir = process.cwd()) {
         const serverResolved = resolveServerProvider(env, null);
         const hasExplicitKey = override && Boolean(override.apiKey?.trim());
         const wantsEnvKey = override && Boolean(override.useEnvKey);
-        const resolved = (hasExplicitKey || wantsEnvKey)
+        const isKeylessClientProvider =
+          override && (override.provider === 'ollama' || override.provider === 'custom');
+        const resolved = (hasExplicitKey || wantsEnvKey || isKeylessClientProvider)
           ? resolveServerProvider(env, override)
           : serverResolved;
-        const allowFallback = !hasExplicitKey;
+        const allowFallback = !hasExplicitKey && !isKeylessClientProvider;
 
         const prompt =
           pathname === '/api/test-connection'
@@ -997,7 +1007,9 @@ export function createAIMiddleware(rootDir = process.cwd()) {
         // the client disconnects (res 'close') so retries/fallbacks don't run
         // in the background after Stop Generation.
         const abortController = new AbortController();
-        res.on('close', () => abortController.abort());
+        res.on('close', () => {
+          if (!res.writableEnded) abortController.abort();
+        });
 
         const { text, resolved: usedProvider } = await callWithEnvFallback(
           env,
@@ -1019,10 +1031,19 @@ export function createAIMiddleware(rootDir = process.cwd()) {
           source: usedProvider.source,
         });
       } catch (err) {
-        const classified = classifyUpstreamError(
-          err.status ?? null,
-          err instanceof Error ? err.message : 'Server AI call failed',
-        );
+        let classified;
+        if (err.code && err.retryable !== undefined) {
+          classified = {
+            code: err.code,
+            retryable: err.retryable,
+            retryAfterMs: err.retryAfterMs,
+          };
+        } else {
+          classified = classifyUpstreamError(
+            err.status ?? null,
+            err instanceof Error ? err.message : 'Server AI call failed',
+          );
+        }
         const statusMap = {
           [UpstreamErrorCode.AUTH_ERROR]: 401,
           [UpstreamErrorCode.NO_CREDITS]: 402,
