@@ -31,6 +31,16 @@ Configure one or more providers via server `.env` (zero browser setup required) 
 | **Ollama (Local)** | `OLLAMA_ENABLED=true` | `qwen2.5:7b` |
 | **Custom OpenAI-Compatible** | `CUSTOM_AI_BASE_URL` / `CUSTOM_AI_MODEL` | — |
 
+### Client-side provider overrides (AI Settings)
+
+When you set a provider in AI Settings:
+
+- **With an API key** — The request uses your key only; no server `.env` key or failover is involved.
+- **With `useEnvKey` enabled** — The server `.env` key for that provider is used; server-side failover stays enabled.
+- **Keyless `ollama` or `custom`** — The override is honored and routed to the local/custom endpoint; it no longer silently falls back to a server-configured provider.
+
+The AI proxy honors the upstream `Retry-After` header for rate-limited responses, aborts in-flight fetches on client disconnect, and preserves structured error codes (e.g. deadline-exceeded is not retried) when reporting failures to the client.
+
 ## Quick Start
 
 1. **Install dependencies**
