@@ -329,6 +329,10 @@ async function generateWithFailover<T>(
   difficultyMix?: { easy: number; medium: number; hard: number },
 ): Promise<{
   items: Array<{ item: T; provider: AIProviderId; model: string }>;
+  /** Items beyond minCount (late answers from hedged/parallel providers) that
+   *  were not needed for the target count but are preserved as additional
+   *  questions in the question bank. */
+  overflow: Array<{ item: T; provider: AIProviderId; model: string }>;
   warnings: string[];
 }> {
   if (candidates.length === 0) {
@@ -451,16 +455,14 @@ async function generateWithFailover<T>(
     | { error: ServerAIError; provider: AIProviderId; model: string }
     | null;
 
-  const HEDGE_DELAY_MS = 8000;
+  const HEDGE_DELAY_MS = 20000;
 
   // Primary provider: start immediately.
   const primary = healthyCandidates[0];
   const primaryPromise = runOne(primary).catch(() => null as RunOneResult);
 
-  // Hedge timer: if primary is slow, start backups in parallel so slow
+  // Hedge timer: if primary is slow (>20s), start backups in parallel so slow
   // providers (e.g. NVIDIA/OpenRouter) do not block faster providers.
-  // Slow providers are NOT cancelled — they run to completion and their
-  // answers are pooled together with faster providers' answers.
   let backupPromise: Promise<RunOneResult[]> | null = null;
 
   const hedgeTimer = setTimeout(() => {
@@ -472,14 +474,18 @@ async function generateWithFailover<T>(
   const primaryResult = await primaryPromise;
   clearTimeout(hedgeTimer);
 
-  // Ensure backup providers run to completion and their results are pooled
-  // (not cancelled). If the hedge timer hasn't fired yet (primary was fast),
-  // start backups now so their answers contribute to the pool.
+  // Save requests/tokens: only call backup providers if the hedge already
+  // fired OR the primary failed/came back short of minCount. If primary
+  // succeeded with enough questions before the hedge timer, skip backups.
+  const primarySatisfied =
+    primaryResult && 'items' in primaryResult && primaryResult.items.length >= minCount;
   const backupSettled: RunOneResult[] = backupPromise
     ? await backupPromise
-    : await Promise.all(
-        healthyCandidates.slice(1).map((c) => runOne(c).catch(() => null)),
-      );
+    : primarySatisfied
+      ? []
+      : await Promise.all(
+          healthyCandidates.slice(1).map((c) => runOne(c).catch(() => null)),
+        );
 
   // Merge results: primary first, then backups round-robin.
   const allResults: Array<{
@@ -601,7 +607,21 @@ async function generateWithFailover<T>(
     }
   }
 
-  return { items: merged, warnings };
+  // Collect overflow: remaining items from all provider queues that were not
+  // needed to reach minCount. These are late answers from hedged/parallel
+  // providers — preserve them in the question bank as additional questions.
+  const overflow: Array<{ item: T; provider: AIProviderId; model: string }> = [];
+  for (const q of queues) {
+    while (q.length > 0) {
+      const entry = q.shift()!;
+      const stem = stemOf(entry.item);
+      if (seen.has(stem)) continue;
+      seen.add(stem);
+      overflow.push(entry);
+    }
+  }
+
+  return { items: merged, overflow, warnings };
 }
 
 /** Extracts a stable de-duplication key from a parsed item (prompt stem). */
@@ -704,7 +724,7 @@ async function planSyllabusParts(
 }
 
 /** Deterministic shuffle (Fisher–Yates) so assembly is random but stable. */
-function shuffle<T>(list: T[]): T[] {
+export function shuffle<T>(list: T[]): T[] {
   const arr = [...list];
   for (let i = arr.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -905,7 +925,7 @@ async function generateForProvider(
   // target or no forward progress is made. The AI often returns fewer questions
   // than requested per batch, so we top up to hit the allocation.
   let providerTopUpRounds = 0;
-  while (collected.length < count && providerTopUpRounds < 5) {
+  while (collected.length < count && providerTopUpRounds < 2) {
     providerTopUpRounds += 1;
     const missing = count - collected.length;
     const existingStems = new Set(collected.map((q) => q.prompt.slice(0, 90)));
@@ -1711,7 +1731,17 @@ export async function topUpTestQuestions(
     if (!bpSection) return sec;
     const target = getSectionTotalQuestions(bpSection);
     const have = sec.questions.length;
-    if (have >= target) return sec;
+    if (have === target) return sec;
+    // When there are more questions than the target (overage from generation
+    // or late answers), keep all in the question bank but randomly select the
+    // exact target count for the actual test paper.
+    if (have > target) {
+      changed = true;
+      return {
+        ...sec,
+        testQuestionIds: shuffle(sec.questions).slice(0, target).map((q) => q.id),
+      };
+    }
 
     let collected = [...sec.questions];
     const addedIds: string[] = [];
@@ -1829,12 +1859,19 @@ export async function generateTestWithAI(
      * syllabus automatically across the chosen providers.
      */
     allowedProviders?: AIProviderId[];
+    /**
+     * Fired once when the total generated question count reaches the blueprint
+     * target — the UI can use this to offer a "proceed to next step" button
+     * without waiting for overage/late answers to finish.
+     */
+    onEnoughQuestions?: () => void;
   },
 ): Promise<{ test: GeneratedTest; warnings: string[] }> {
   const sections: TestSectionData[] = [];
   const allWarnings: string[] = [];
   const totalTarget = getBlueprintTotalQuestions(blueprint);
   let totalGenerated = 0;
+  let enoughQuestionsFired = false;
   let usedProvider: AIProviderId =
     options?.serverHealth?.provider ?? settings.activeProvider;
   let usedModel =
@@ -2005,6 +2042,20 @@ export async function generateTestWithAI(
           usedModel = info.model;
         }
         collected = collected.concat(tagged);
+        // Preserve late answers from hedged/parallel providers (overflow beyond
+        // the batch minCount) as additional questions in the question bank.
+        const batchStems = new Set(collected.map((q) => q.prompt.slice(0, 90)));
+        const batchOverflow = result.overflow
+          .filter((e) => !batchStems.has(e.item.prompt.slice(0, 90)))
+          .map((e) => ({
+            ...e.item,
+            sourceProvider: e.provider,
+            sourceModel: e.model,
+          }));
+        if (batchOverflow.length > 0) {
+          collected = collected.concat(batchOverflow);
+          totalGenerated += batchOverflow.length;
+        }
         totalGenerated += tagged.length;
         allWarnings.push(
           ...result.warnings.map((w) => `[${bpSection.name}] ${w}`),
@@ -2037,7 +2088,7 @@ export async function generateTestWithAI(
     // gets its missing questions filled by the others.
     let topUpRounds = 0;
     let lastTopUpErr: Error | null = null;
-    while (collected.length < totalCount && topUpRounds < 8) {
+    while (collected.length < totalCount && topUpRounds < 3) {
       topUpRounds += 1;
       const missing = totalCount - collected.length;
       const existingStems = new Set(
@@ -2093,6 +2144,20 @@ export async function generateTestWithAI(
           usedModel = info.model;
         }
         collected = collected.concat(fresh);
+        // Preserve late answers from hedged/parallel providers (overflow beyond
+        // the top-up minCount) as additional questions in the question bank.
+        const topUpStems = new Set(collected.map((q) => q.prompt.slice(0, 90)));
+        const topUpOverflow = result.overflow
+          .filter((e) => !topUpStems.has(e.item.prompt.slice(0, 90)))
+          .map((e) => ({
+            ...e.item,
+            sourceProvider: e.provider,
+            sourceModel: e.model,
+          }));
+        if (topUpOverflow.length > 0) {
+          collected = collected.concat(topUpOverflow);
+          totalGenerated += topUpOverflow.length;
+        }
         totalGenerated += fresh.length;
         lastTopUpErr = null;
         allWarnings.push(
@@ -2184,6 +2249,14 @@ export async function generateTestWithAI(
       totalTarget,
       stage: 'done',
     });
+
+    // Fire once when the total generated count reaches the blueprint target,
+    // so the UI can offer a "proceed to next step" button without waiting for
+    // overage/late answers to finish.
+    if (!enoughQuestionsFired && totalGenerated >= totalTarget) {
+      enoughQuestionsFired = true;
+      options?.onEnoughQuestions?.();
+    }
   }
 
   if (sections.length === 0 || totalGenerated === 0) {

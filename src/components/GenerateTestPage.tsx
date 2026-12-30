@@ -68,7 +68,7 @@ export function GenerateTestPage({
   );
   const [verifyKeys, setVerifyKeys] = useState(aiSettings.verifyAnswers);
   const [isGenerating, setIsGenerating] = useState(false);
-  const [refreshingHealth, setRefreshingHealth] = useState(false);
+  const [_refreshingHealth, setRefreshingHealth] = useState(false);
   const [progress, setProgress] = useState<GenerationProgress | null>(null);
   const [activity, setActivity] = useState<GenerationActivity>([]);
   const [promptLog, setPromptLog] = useState<PromptLogEntry[]>([]);
@@ -77,6 +77,7 @@ export function GenerateTestPage({
   const [error, setError] = useState<string | null>(null);
   const [apiError, setApiError] = useState<ServerAIError | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
+  const [enoughQuestions, setEnoughQuestions] = useState(false);
   // Which providers to use for QUESTION GENERATION. Empty = all configured.
   const [selectedProviders, setSelectedProviders] = useState<AIProviderId[]>([]);
   const abortRef = useRef<AbortController | null>(null);
@@ -131,6 +132,7 @@ export function GenerateTestPage({
     setApiError(null);
     setShowApiError(false);
     setWarnings([]);
+    setEnoughQuestions(false);
     setProgress(null);
     setActivity([]);
     setPromptLog([]);
@@ -153,6 +155,7 @@ export function GenerateTestPage({
             setPromptLog((prev) => [...prev, { provider, model, prompt }]),
           allowedProviders:
             selectedProviders.length > 0 ? selectedProviders : undefined,
+          onEnoughQuestions: () => setEnoughQuestions(true),
         },
       );
       setWarnings(result.warnings);
@@ -297,23 +300,30 @@ export function GenerateTestPage({
                 <button
                   type="button"
                   onClick={() => void handleRefresh()}
-                  disabled={refreshingHealth}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 ring-1 ring-amber-300 hover:bg-amber-100/60"
+                  disabled={isGenerating}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-50 disabled:opacity-40`}
                 >
-                  <RefreshCw
-                    className={`h-3.5 w-3.5 ${
-                      refreshingHealth ? 'animate-spin' : ''
-                    }`}
-                  />
-                  Check .env Again
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Retry Health Check
                 </button>
-                <Link
-                  to="/settings"
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800"
-                >
-                  <Settings className="h-3.5 w-3.5" />
-                  Or Enter Free Key Here
-                </Link>
+              </div>
+            </div>
+          )}
+
+          {/* Enough Questions Reached */}
+          {isGenerating && enoughQuestions && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3">
+              <div className="flex items-start gap-2.5">
+                <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600" />
+                <div className="text-xs text-emerald-900">
+                  <p className="text-sm font-bold">
+                    Enough questions generated — you can proceed to the next step
+                  </p>
+                  <p className="mt-1 text-emerald-700 text-xs">
+                    Late answers from parallel providers will still be added to
+                    the question bank as additional questions.
+                  </p>
+                </div>
               </div>
             </div>
           )}
