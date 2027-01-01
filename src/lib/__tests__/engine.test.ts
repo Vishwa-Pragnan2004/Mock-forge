@@ -1,10 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, afterEach, vi } from 'vitest';
 import { DEMO_TESTS } from '../../data/demoTests';
 import { EXAM_PRESETS } from '../../data/presets';
 import {
   computeTestAnalytics,
   createTargetedBlueprintFromWeakTopics,
 } from '../analytics';
+import {
+  generateTestWithAI,
+  type ServerAIHealth,
+} from '../aiClients';
+import type { AIProviderSettings, ExamBlueprint } from '../../types/exam';
 import {
   buildSectionPrompt,
   parseAIQuestionsResponse,
@@ -94,6 +99,85 @@ describe('promptAndParser', () => {
     const result = parseAIQuestionsResponse(raw, catVarc, 'sec-varc');
     expect(result.questions[1].passageText).toBe('Short reading passage.');
     expect(result.questions[1].passageTitle).toBe('Urban Transit');
+  });
+
+  it('maps numeric correct answers as 1-based option index, not zero-based', () => {
+    const section = EXAM_PRESETS[0].sections[0];
+    // AI returns correctAnswer as a number: "2" should mean option B (1-based),
+    // not the third option (zero-based index 2).
+    const raw = JSON.stringify({
+      questions: [
+        {
+          type: 'single_mcq',
+          prompt: 'Which is 2+2?',
+          options: [
+            { id: 'A', text: '3' },
+            { id: 'B', text: '4' },
+            { id: 'C', text: '5' },
+            { id: 'D', text: '6' },
+          ],
+          correctAnswer: 2,
+          explanation: 'obvious',
+        },
+      ],
+    });
+    const result = parseAIQuestionsResponse(raw, section, 'sec-1');
+    expect(result.questions[0].correctOptions).toEqual(['B']);
+  });
+
+  it('matches numeric answer strings to option id/text without zero-index aliasing', () => {
+    const section = EXAM_PRESETS[0].sections[0];
+    // Options include an id "0"; a correctAnswer of "0" must map to option id
+    // "0", not to the first positional option.
+    const raw = JSON.stringify({
+      questions: [
+        {
+          type: 'single_mcq',
+          prompt: 'Pick the matching id',
+          options: [
+            { id: '0', text: 'zero' },
+            { id: 'A', text: 'alpha' },
+          ],
+          correctOptions: ['0'],
+          explanation: 'x',
+        },
+      ],
+    });
+    const result = parseAIQuestionsResponse(raw, section, 'sec-1');
+    expect(result.questions[0].correctOptions).toEqual(['0']);
+  });
+
+  it('skips a question instead of defaulting the key to option A when no answer resolves', () => {
+    const section = EXAM_PRESETS[0].sections[0];
+    const raw = JSON.stringify({
+      questions: [
+        {
+          type: 'single_mcq',
+          prompt: 'Unparseable answer',
+          options: [
+            { id: 'A', text: 'one' },
+            { id: 'B', text: 'two' },
+          ],
+          correctAnswer: 'not-a-real-option',
+          explanation: 'x',
+        },
+        {
+          type: 'single_mcq',
+          prompt: 'Good question',
+          options: [
+            { id: 'A', text: 'one' },
+            { id: 'B', text: 'two' },
+          ],
+          correctOptions: ['B'],
+          explanation: 'x',
+        },
+      ],
+    });
+    const result = parseAIQuestionsResponse(raw, section, 'sec-1');
+    expect(result.questions).toHaveLength(1);
+    expect(result.questions[0].prompt).toBe('Good question');
+    expect(result.questions[0].correctOptions).toEqual(['B']);
+    expect(result.warnings.join(' ')).toMatch(/could not determine the correct option/i);
   });
 });
 
@@ -192,5 +276,120 @@ describe('analytics and grading engine', () => {
     );
     expect(singleCount).toBe(140);
     expect(numCount).toBe(10);
+  });
+});
+
+describe('generateTestWithAI enough-questions signal', () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  function makeSettings(): AIProviderSettings {
+    return {
+      activeProvider: 'gemini',
+      verifyAnswers: false,
+      providers: {
+        gemini: {
+          apiKey: 'test',
+          model: 'gemini-3.5-flash',
+          baseUrl: 'https://example.invalid',
+        },
+        groq: { apiKey: '', model: '', baseUrl: '' },
+        openrouter: { apiKey: '', model: '', baseUrl: '' },
+        nvidia: { apiKey: '', model: '', baseUrl: '' },
+        ollama: { apiKey: '', model: '', baseUrl: '' },
+        custom: { apiKey: '', model: '', baseUrl: '' },
+        cloudflare: { apiKey: '', model: '', baseUrl: '' },
+      },
+    };
+  }
+
+  function fakeBlueprint(sections: { name: string; count: number }[]): ExamBlueprint {
+    return {
+      id: 'bp-test',
+      name: 'Test Blueprint',
+      category: 'test',
+      timingMode: 'overall',
+      totalTimeMinutes: 60,
+      enableCalculator: false,
+      hideTopicTagsDuringTest: false,
+      strictMode: false,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      sections: sections.map((s) => ({
+        id: `sec-${s.name}`,
+        name: s.name,
+        timeLimitMinutes: 30,
+        syllabus: 'topic',
+        difficultyMix: { easy: 50, medium: 50, hard: 0 },
+        passageSetCount: 0,
+        questionMix: [
+          {
+            type: 'single_mcq',
+            count: s.count,
+            positiveMarks: 4,
+            negativeMarks: 1,
+          },
+        ],
+      })),
+    };
+  }
+
+  const health: ServerAIHealth = {
+    ready: true,
+    source: 'env',
+    provider: 'gemini',
+    providerLabel: 'Test',
+    model: 'gemini-3.5-flash',
+    configuredProviders: [],
+  };
+
+  // Two sections, each needing 2 questions. Serve 2 unique questions per call.
+  const serve = (n: number) => ({
+    questions: Array.from({ length: n }, (_, i) => ({
+      type: 'single_mcq',
+      topic: 't',
+      difficulty: 'easy',
+      prompt: `Q-${i}`,
+      options: [
+        { id: 'A', text: 'a' },
+        { id: 'B', text: 'b' },
+      ],
+      correctOptions: ['A'],
+      explanation: 'x',
+    })),
+  });
+
+  it('fires onEnoughQuestions exactly once once every section has its target', async () => {
+    let calls = 0;
+    globalThis.fetch = vi.fn(async () => {
+      calls += 1;
+      // Each section request returns 2 questions; split generation uses one
+      // provider so a single batch per section of size 2.
+      return new Response(JSON.stringify({ ok: true, text: JSON.stringify(serve(2)), provider: 'gemini', model: 'm' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    const bp = fakeBlueprint([
+      { name: 'S1', count: 2 },
+      { name: 'S2', count: 2 },
+    ]);
+    let fired = 0;
+    const result = await generateTestWithAI(bp, makeSettings(), 'T', {
+      serverHealth: health,
+      onEnoughQuestions: () => {
+        fired += 1;
+      },
+    });
+
+    expect(fired).toBe(1);
+    // Both sections fully generated (2+2).
+    expect(result.test.sections).toHaveLength(2);
+    expect(result.test.sections[0].questions.length).toBeGreaterThanOrEqual(2);
+    expect(result.test.sections[1].questions.length).toBeGreaterThanOrEqual(2);
   });
 });

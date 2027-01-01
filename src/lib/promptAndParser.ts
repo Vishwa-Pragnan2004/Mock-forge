@@ -625,7 +625,22 @@ function normalizeCorrectOptions(
   const validIds = new Set(options.map((o) => o.id));
   const mapSingleToken = (token: unknown): string | null => {
     if (typeof token === 'number' && Number.isInteger(token)) {
-      return options[token]?.id ?? null;
+      // A bare integer is ambiguous: it could be a 1-based option number
+      // ("1" -> first option) or a zero-based index. Treat it as an option
+      // ID/text first, then fall back to a 1-based positional index so the
+      // common "answer: 1" == first option convention still works, but never
+      // silently alias a numeric answer to a positional index for MCQ keys.
+      const asId = options.find(
+        (o) => String(o.id) === String(token),
+      );
+      if (asId) return asId.id;
+      const byText = options.find(
+        (o) => String(o.text).trim() === String(token),
+      );
+      if (byText) return byText.id;
+      // 1-based positional index (AI convention "1" == first option).
+      if (token >= 1 && token <= options.length) return options[token - 1].id;
+      return null;
     }
     const str = String(token ?? '').trim();
     if (!str) return null;
@@ -634,14 +649,18 @@ function normalizeCorrectOptions(
     // Match "Option B" or "B)"
     const letterMatch = upper.match(/^(?:OPTION\s*)?([A-F])(?:[).:\s]|$)/);
     if (letterMatch && validIds.has(letterMatch[1])) return letterMatch[1];
-    // Match index string "0", "1"
+    // Match exact option text (case-insensitive).
+    const byText = options.find(
+      (o) => o.text.trim().toLowerCase() === str.toLowerCase(),
+    );
+    if (byText) return byText.id;
+    // Numeric string: resolve as an option ID or exact text first, then a
+    // 1-based positional index (do NOT treat "0" as index 0).
     if (/^\d+$/.test(str)) {
-      const idx = Number(str);
-      if (options[idx]) return options[idx].id;
+      const num = Number(str);
+      if (num >= 1 && num <= options.length) return options[num - 1].id;
     }
-    // Match exact option text
-    const byText = options.find((o) => o.text.toLowerCase() === str.toLowerCase());
-    return byText ? byText.id : null;
+    return null;
   };
 
   if (Array.isArray(rawCorrect)) {
@@ -802,10 +821,12 @@ export function parseAIQuestionsResponse(
         options,
       );
       if (correctOptions.length === 0) {
-        correctOptions = [options[0].id];
+        // Do not invent a key: skip the question rather than silently grading
+        // against option A, which would produce wrong analytics.
         warnings.push(
-          `Q${idx + 1}: could not determine correct option; defaulted to ${options[0].id}. Review key in analytics.`,
+          `Q${idx + 1}: could not determine the correct option; skipped. Review the AI response.`,
         );
+        return;
       }
     }
 

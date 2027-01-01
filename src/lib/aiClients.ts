@@ -2324,16 +2324,18 @@ export async function generateTestWithAI(
       stage: 'done',
     });
 
-    // Track per-section target completion so "enough questions" only fires
-    // when every section that needs questions has reached its target — not
-    // just when the global sum (including overflow) happens to cross it.
+    // Track per-section target completion so "enough questions" fires exactly
+    // once, only after EVERY section that has questions has reached its target
+    // (measured on generated counts, so overage does not cause a premature
+    // signal). Evaluated after each section completes; the first time the
+    // running count equals the number of target-bearing sections it fires.
     if (collected.length >= totalCount) {
       sectionsMeetingTarget += 1;
     }
 
     // Fire once when every section that needs questions has met its target,
-    // so the UI can offer a "proceed to next step" button without waiting for
-    // overage/late answers to finish.
+    // so the UI can offer a "proceed to next step" button before overage/late
+    // answers from still-running hedged providers are fully folded in.
     if (
       !enoughQuestionsFired &&
       sectionsMeetingTarget === sectionsNeedingQuestions

@@ -679,18 +679,29 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
 
       // OpenRouter guard: only send :free models. Paid models (no :free
       // suffix, or not openrouter/free) return 402 Insufficient Credits and
-      // will never succeed — skip them entirely instead of burning attempts.
+      // will never succeed — so if the configured primary model is paid, fall
+      // back to the known :free fallbacks instead of hard-failing. Only throw
+      // if no free model exists at all.
       if (config.provider === 'openrouter') {
         const freeModels = modelList.filter(
           (m) => m.endsWith(':free') || m === 'openrouter/free',
         );
         if (freeModels.length === 0) {
-          throw new Error(
-            'OpenRouter requires a free model (:free suffix). Set OPENROUTER_MODEL to e.g. meta-llama/llama-3.2-3b-instruct:free in .env or AI Settings.',
+          // The chosen model was paid; retry with the built-in free fallbacks.
+          const builtin = OPENROUTER_MODEL_FALLBACKS.filter(
+            (m) => m.endsWith(':free') || m === 'openrouter/free',
           );
+          if (builtin.length === 0) {
+            throw new Error(
+              'OpenRouter requires a free model (:free suffix). Set OPENROUTER_MODEL to e.g. meta-llama/llama-3.2-3b-instruct:free in .env or AI Settings.',
+            );
+          }
+          modelList.length = 0;
+          modelList.push(...builtin);
+        } else {
+          modelList.length = 0;
+          modelList.push(...freeModels);
         }
-        modelList.length = 0;
-        modelList.push(...freeModels);
       }
 
       // Filter out circuit-broken models
