@@ -7,6 +7,7 @@ import {
 } from '../analytics';
 import {
   generateTestWithAI,
+  topUpTestQuestions,
   type ServerAIHealth,
 } from '../aiClients';
 import type { AIProviderSettings, ExamBlueprint } from '../../types/exam';
@@ -391,5 +392,71 @@ describe('generateTestWithAI enough-questions signal', () => {
     expect(result.test.sections).toHaveLength(2);
     expect(result.test.sections[0].questions.length).toBeGreaterThanOrEqual(2);
     expect(result.test.sections[1].questions.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('uses a fast backup and aborts a stalled primary', async () => {
+    vi.useFakeTimers();
+    try {
+      const settings = makeSettings();
+      settings.providers.groq.apiKey = 'other';
+      const aborted = vi.fn();
+      globalThis.fetch = vi.fn(async (_url, init) => {
+        if (JSON.parse(String(init?.body)).providerOverride.provider === 'gemini') {
+          return new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => {
+            aborted();
+            reject(new Error('cancelled'));
+          }));
+        }
+        return Response.json({ ok: true, text: JSON.stringify(serve(1)), provider: 'groq', model: 'm' });
+      });
+      const pending = generateTestWithAI(fakeBlueprint([{ name: 'A', count: 1 }]), settings, 'T');
+      await vi.advanceTimersByTimeAsync(20001);
+      const result = await pending;
+      expect(result.test.sections[0].questions[0].sourceProvider).toBe('groq');
+      expect(aborted).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases all slots after active and queued generations are cancelled', async () => {
+    const controller = new AbortController();
+    const bp = fakeBlueprint([{ name: 'A', count: 1 }]);
+    const settings = makeSettings();
+    globalThis.fetch = vi.fn((_url, init) => new Promise<Response>((_, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('cancelled')));
+    }));
+    const pending = Array.from({ length: 6 }, () =>
+      generateTestWithAI(bp, settings, 'T', { signal: controller.signal }));
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+    controller.abort();
+    await Promise.allSettled(pending);
+    globalThis.fetch = vi.fn(async () => Response.json({
+      ok: true, text: JSON.stringify(serve(1)), provider: 'gemini', model: 'm',
+    }));
+    const result = await generateTestWithAI(bp, settings, 'T', { allowedProviders: ['gemini'] });
+    expect(result.test.allowedProviders).toEqual(['gemini']);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the selected provider for a saved paper and its later top-up', async () => {
+    const bp = fakeBlueprint([{ name: 'A', count: 1 }]);
+    const settings = makeSettings();
+    const providers: string[] = [];
+    globalThis.fetch = vi.fn(async (_url, init) => {
+      const { providerOverride } = JSON.parse(String(init?.body));
+      providers.push(providerOverride.provider);
+      return Response.json({ ok: true, text: JSON.stringify(serve(1)), provider: 'groq', model: 'm' });
+    });
+    const serverHealth = { ...health, configuredProviders: ['gemini', 'groq'] };
+    const { test } = await generateTestWithAI(bp, settings, 'T', {
+      serverHealth, allowedProviders: ['groq'],
+    });
+    const saved = JSON.parse(JSON.stringify(test));
+    saved.sections[0].questions = [];
+    saved.sections[0].testQuestionIds = [];
+    const filled = await topUpTestQuestions(saved, bp, settings, { serverHealth });
+    expect(filled.test.sections[0].questions).toHaveLength(1);
+    expect(providers).toEqual(['groq', 'groq']);
   });
 });

@@ -1,5 +1,4 @@
 import { DEMO_TESTS } from '../data/demoTests';
-import { EXAM_PRESETS } from '../data/presets';
 import type {
   AIProviderSettings,
   ExamBlueprint,
@@ -98,26 +97,7 @@ function safeWrite<T>(key: string, value: T): void {
 
 export function loadBlueprints(): ExamBlueprint[] {
   const stored = safeRead<ExamBlueprint[] | null>(KEYS.blueprints, null);
-  if (stored && stored.length > 0) {
-    // Migration: drop the legacy auto-seeded preset exams (JEE/NEET/etc.) that
-    // older versions created, so the custom builder is a clean slate. Blueprints
-    // the user actually customised (renamed / edited) are kept.
-    const presetNames = new Set(EXAM_PRESETS.map((p) => p.name));
-    const cleaned = stored.filter((bp) => {
-      if (!presetNames.has(bp.name)) return true;
-      // Keep if the user added their own content beyond the preset defaults.
-      return Boolean(bp.examGoal?.trim());
-    });
-    if (cleaned.length === 0) {
-      const blank = createBlankBlueprint();
-      safeWrite(KEYS.blueprints, [blank]);
-      return [blank];
-    }
-    if (cleaned.length !== stored.length) {
-      safeWrite(KEYS.blueprints, cleaned);
-    }
-    return cleaned;
-  }
+  if (Array.isArray(stored) && stored.length) return stored;
   // Custom test builder starts as a brand-new blank slate (no preset exams).
   const blank = createBlankBlueprint();
   safeWrite(KEYS.blueprints, [blank]);
@@ -161,7 +141,7 @@ export function saveBlueprints(blueprints: ExamBlueprint[]): void {
 
 export function loadTests(): GeneratedTest[] {
   const stored = safeRead<GeneratedTest[] | null>(KEYS.tests, null);
-  if (stored && stored.length > 0) return stored;
+  if (Array.isArray(stored)) return stored;
   safeWrite(KEYS.tests, DEMO_TESTS);
   return DEMO_TESTS;
 }
@@ -181,6 +161,13 @@ export function saveAttempts(attempts: TestAttempt[]): void {
 export function loadAISettings(): AIProviderSettings {
   const stored = safeRead<Partial<AIProviderSettings> | null>(KEYS.aiSettings, null);
   if (!stored) return DEFAULT_AI_SETTINGS;
+  // Discard legacy persisted credentials before hydrating the settings.
+  if (stored.providers) {
+    for (const cfg of Object.values(stored.providers)) {
+      if (cfg) delete (cfg as Partial<typeof cfg>).apiKey;
+    }
+    safeWrite(KEYS.aiSettings, stored);
+  }
   const geminiCfg = { ...DEFAULT_AI_SETTINGS.providers.gemini, ...stored.providers?.gemini };
   const groqCfg = { ...DEFAULT_AI_SETTINGS.providers.groq, ...stored.providers?.groq };
   const openrouterCfg = {
@@ -232,7 +219,11 @@ export function loadAISettings(): AIProviderSettings {
 }
 
 export function saveAISettings(settings: AIProviderSettings): void {
-  safeWrite(KEYS.aiSettings, settings);
+  const preferences = structuredClone(settings);
+  for (const cfg of Object.values(preferences.providers)) {
+    delete (cfg as Partial<typeof cfg>).apiKey;
+  }
+  safeWrite(KEYS.aiSettings, preferences);
 }
 
 export function createInitialAttempt(test: GeneratedTest): TestAttempt {

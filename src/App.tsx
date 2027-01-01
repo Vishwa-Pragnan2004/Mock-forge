@@ -26,6 +26,7 @@ import { TestLibrary } from './components/TestLibrary';
 import { TestRunner } from './components/TestRunner';
 import {
   AI_PROVIDER_META,
+  buildProviderCandidates,
   fetchServerAIHealth,
   shufflePreservingPassages,
   topUpTestQuestions,
@@ -183,7 +184,7 @@ function StudioShell({
       <footer className="mt-10 border-t border-slate-200 bg-white px-4 py-4 text-center text-xs text-slate-500">
         <span className="inline-flex items-center gap-1.5">
           <Compass className="h-3.5 w-3.5 text-blue-600" />
-          All blueprints, mock papers, attempts, and optional API keys stay locally in your browser.
+          Blueprints, papers and attempts are stored locally. Browser API keys are sent to the AI proxy and cleared on reload.
         </span>
       </footer>
     </div>
@@ -619,16 +620,11 @@ export function App() {
     }
   };
 
-  const activeMeta = AI_PROVIDER_META[aiSettings.activeProvider];
-  const clientKeyConfigured =
-    !activeMeta.needsKey ||
-    Boolean(aiSettings.providers[aiSettings.activeProvider].apiKey.trim());
-  const engineReady = Boolean(serverHealth?.ready) || clientKeyConfigured;
-  const headerProviderLabel = serverHealth?.ready
-    ? `AI Ready · ${serverHealth.providerLabel}`
-    : clientKeyConfigured
-      ? `AI Ready · ${activeMeta.label}`
-      : 'Setup Free AI';
+  const firstProvider = buildProviderCandidates(aiSettings, serverHealth)[0];
+  const engineReady = Boolean(firstProvider);
+  const headerProviderLabel = firstProvider
+    ? `AI Ready \u00b7 ${AI_PROVIDER_META[firstProvider.id].label}`
+    : 'Setup Free AI';
 
   return (
     <Routes>

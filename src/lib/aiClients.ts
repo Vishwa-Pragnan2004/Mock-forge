@@ -123,7 +123,19 @@ export const AI_PROVIDER_META: Record<AIProviderId, ProviderMetadata> = {
   },
 };
 
+// Never persist the deployment credential in web storage.
+let accessToken = '';
+export function getAccessToken() { return accessToken; }
+export function setAccessToken(value: string) { accessToken = value.trim(); }
+function apiHeaders(token = accessToken) {
+  return {
+    'Content-Type': 'application/json',
+    ...(token.trim() ? { Authorization: 'Bearer ' + token.trim() } : {}),
+  };
+}
+
 export interface ServerAIHealth {
+  accessError?: string;
   ready: boolean;
   source: 'env' | 'none';
   provider: AIProviderId;
@@ -136,11 +148,12 @@ export async function fetchServerAIHealth(): Promise<ServerAIHealth> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 10000);
   try {
-    const res = await fetch('/api/health', { signal: controller.signal });
-    if (!res.ok) throw new Error('Health check failed');
+    const res = await fetch('/api/health', { signal: controller.signal, headers: apiHeaders() });
+    if (!res.ok) throw new Error((await res.json()).error || 'Health check failed');
     return (await res.json()) as ServerAIHealth;
-  } catch {
+  } catch (error) {
     return {
+      accessError: error instanceof Error ? error.message : 'Health check failed',
       ready: false,
       source: 'none',
       provider: 'gemini',
@@ -153,148 +166,45 @@ export async function fetchServerAIHealth(): Promise<ServerAIHealth> {
   }
 }
 
-function buildClientOverride(
-  settings: AIProviderSettings,
-  serverHealth?: ServerAIHealth | null,
-) {
-  const activeCfg = settings.providers[settings.activeProvider];
-  const meta = AI_PROVIDER_META[settings.activeProvider];
-  const clientConfigured =
-    (!meta.needsKey && Boolean(activeCfg.baseUrl.trim()) && Boolean(activeCfg.model.trim())) ||
-    Boolean(activeCfg.apiKey.trim());
-
-  // When server .env is configured, prefer server .env unless the user
-  // specifically entered an API key in Settings. Keyless providers (ollama,
-  // custom) don't need a key, so don't short-circuit them away.
-  if (serverHealth?.ready && meta.needsKey && !activeCfg.apiKey.trim()) {
-    return null;
-  }
-  if (!clientConfigured) return null;
-
-  return {
-    provider: settings.activeProvider,
-    apiKey: activeCfg.apiKey.trim(),
-    model: activeCfg.model.trim(),
-    baseUrl: activeCfg.baseUrl.trim(),
-  };
+function clientOverride(settings: AIProviderSettings, id: AIProviderId): ProviderOverride | null {
+  const cfg = settings.providers[id];
+  const apiKey = cfg.apiKey.trim();
+  const model = cfg.model.trim();
+  const baseUrl = cfg.baseUrl.trim();
+  if (AI_PROVIDER_META[id].needsKey ? !apiKey : !model || !baseUrl) return null;
+  return { provider: id, apiKey, model, baseUrl };
 }
 
-/**
- * Builds an ordered list of provider overrides to attempt, so generation can
- * fail over to a working provider when the active one errors OR returns fewer
- * questions than requested.
- *
- * Order:
- *  1. The active provider (client key if present, else server .env default).
- *  2. Every other server-.env-configured provider (via useEnvKey).
- *  3. Any other client-configured provider in Settings.
- */
-function buildProviderCandidates(
+function envOverride(provider: AIProviderId): ProviderOverride {
+  return { provider, useEnvKey: true, apiKey: '', model: '', baseUrl: '' };
+}
+
+// The active browser override wins. Otherwise respect the server preference.
+// Always pin requests, including when health discovery is unavailable.
+export function buildProviderCandidates(
   settings: AIProviderSettings,
-  serverHealth?: ServerAIHealth | null,
+  health?: ServerAIHealth | null,
 ): ProviderCandidate[] {
-  const candidates: ProviderCandidate[] = [];
-  const seen = new Set<string>();
-
-  const push = (c: ProviderOverride | null, id: AIProviderId, model: string) => {
-    if (seen.has(id)) return;
-    seen.add(id);
-    candidates.push({ id, override: c, model });
+  if (health?.accessError) return [];
+  const candidates = new Map<AIProviderId, ProviderCandidate>();
+  const add = (override: ProviderOverride, model = override.model) => {
+    const id = override.provider;
+    if (!candidates.has(id)) candidates.set(id, { id, override, model });
   };
-
-  // 1. Active provider
-  const primary = buildClientOverride(settings, serverHealth);
-  const primaryId = primary?.provider ?? settings.activeProvider;
-  if (primary) {
-    push(
-      primary,
-      primaryId,
-      primary?.model ?? settings.providers[primaryId]?.model ?? '',
-    );
-  } else if (
-    serverHealth?.ready &&
-    serverHealth.configuredProviders?.includes(primaryId)
-  ) {
-    // Server .env is configured for the active provider; request it explicitly
-    // via useEnvKey so the server uses that provider (not configured[0]).
-    const model =
-      settings.providers[primaryId]?.model?.trim() ||
-      AI_PROVIDER_META[primaryId]?.suggestedModels[0] ||
-      '';
-    if (model) {
-      push(
-        {
-          provider: primaryId,
-          apiKey: '',
-          model,
-          baseUrl: '',
-          useEnvKey: true,
-        },
-        primaryId,
-        model,
-      );
+  const active = clientOverride(settings, settings.activeProvider);
+  if (active) add(active);
+  if (health?.ready) {
+    add(envOverride(health.provider), health.model);
+    for (const id of health.configuredProviders as AIProviderId[]) {
+      if (Object.hasOwn(settings.providers, id)) add(envOverride(id), settings.providers[id].model);
     }
-  } else if (!serverHealth?.ready) {
-    // Server health unknown/not ready; let the server decide the provider.
-    push(null, primaryId, settings.providers[primaryId]?.model ?? '');
   }
-  // If server is ready but primaryId isn't configured, skip — step 2 covers
-  // the configured providers so we don't schedule the same server provider twice.
-
-  // 2. Other env-configured providers on the server
-  const envProviders = serverHealth?.configuredProviders ?? [];
-  for (const pid of envProviders) {
-    if (seen.has(pid)) continue;
-    const id = pid as AIProviderId;
-    const meta = AI_PROVIDER_META[id];
-    const model =
-      settings.providers[id]?.model?.trim() ||
-      meta?.suggestedModels[0] ||
-      '';
-    if (!model) continue;
-    push(
-      {
-        provider: id,
-        apiKey: '',
-        model,
-        baseUrl: '',
-        useEnvKey: true,
-      },
-      id,
-      model,
-    );
+  for (const id of Object.keys(settings.providers) as AIProviderId[]) {
+    if (!AI_PROVIDER_META[id].needsKey) continue;
+    const override = clientOverride(settings, id);
+    if (override) add(override);
   }
-
-  // 3. Other client-configured providers in Settings.
-  //    For key-based providers, a pasted API key means it's ready.
-  //    For keyless providers (ollama/custom) we must NOT assume the default
-  //    localhost URL is live — only include them when the user explicitly
-  //    selected them as the active provider (server-configured ollama is
-  //    already handled via env in step 2).
-  for (const pid of Object.keys(settings.providers) as AIProviderId[]) {
-    if (seen.has(pid)) continue;
-    const cfg = settings.providers[pid];
-    const meta = AI_PROVIDER_META[pid];
-    let clientConfigured: boolean;
-    if (meta.needsKey) {
-      clientConfigured = Boolean(cfg.apiKey.trim());
-    } else {
-      clientConfigured = pid === settings.activeProvider;
-    }
-    if (!clientConfigured) continue;
-    push(
-      {
-        provider: pid,
-        apiKey: cfg.apiKey.trim(),
-        model: cfg.model.trim(),
-        baseUrl: cfg.baseUrl.trim(),
-      },
-      pid,
-      cfg.model.trim(),
-    );
-  }
-
-  return candidates;
+  return [...candidates.values()];
 }
 
 interface FailoverGenOptions {
@@ -312,7 +222,7 @@ interface FailoverGenOptions {
  *
  * Strategy:
  *  1. Start with the PRIMARY (fastest healthy) provider immediately.
- *  2. After a short hedge delay (8s), if the primary hasn't returned, start
+ *  2. After a short hedge delay (20s), if the primary hasn't returned, start
  *     backup providers in parallel so slow providers don't stall the run.
  *  3. Cap concurrent in-flight calls at MAX_CONCURRENT_CALLS (3) so we don't
  *     blast all providers simultaneously.
@@ -371,6 +281,8 @@ async function generateWithFailover<T>(
 
   const warnings: string[] = [];
 
+  const stop = new AbortController();
+  const signal = opts.signal ? AbortSignal.any([opts.signal, stop.signal]) : stop.signal;
   // Helper: run a single provider call with concurrency limiting + circuit break
   const runOne = async (candidate: ProviderCandidate): Promise<
     | {
@@ -380,13 +292,11 @@ async function generateWithFailover<T>(
     | { error: ServerAIError; provider: AIProviderId; model: string }
     | null
   > => {
-    if (opts.signal?.aborted) throw new Error('Generation cancelled.');
+    if (signal?.aborted) throw new Error('Generation cancelled.');
     try {
-      await acquireCallSlot();
-      // Re-check after waking from the queue: an abort that landed while
-      // queued must not count as a provider failure.
-      if (opts.signal?.aborted) throw new Error('Generation cancelled.');
+      await acquireCallSlot(signal);
       try {
+        signal.throwIfAborted();
         opts.onPrompt?.(candidate.id, candidate.model, prompt);
         // Cap the requested count for limited-batch providers (NVIDIA/OpenRouter)
         // so heavy lifters (Gemini/Groq) aren't capped by them.
@@ -401,7 +311,7 @@ async function generateWithFailover<T>(
           }
         }
         const reply = await callServerAIRaw(
-          cappedPrompt, candidate.override, true, opts.signal,
+          cappedPrompt, candidate.override, true, signal,
         );
         const parsed = parse(reply.text);
         recordActivity(opts.onActivity, candidate.id, candidate.model, {
@@ -419,7 +329,7 @@ async function generateWithFailover<T>(
     } catch (err) {
       // A client abort is user cancellation, not a provider failure — never
       // trip the circuit breaker for it.
-      if (opts.signal?.aborted) throw err;
+      if (signal?.aborted) throw err;
       // Trust the error code/classification sent by the server (set in
       // callServerAIRaw from data.code / data.retryable / data.retryAfterMs).
       // Only fall back to client-side string matching if the server didn't
@@ -457,37 +367,41 @@ async function generateWithFailover<T>(
 
   const HEDGE_DELAY_MS = 20000;
 
-  // Primary provider: start immediately.
-  const primary = healthyCandidates[0];
-  const primaryPromise = runOne(primary).catch(() => null as RunOneResult);
+  const results = new Map<number, RunOneResult>();
+  const distinct = new Set<string>();
+  await new Promise<void>((resolve) => {
+    let started = 0;
+    let finished = false;
+    const finish = () => {
+      finished = true;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      stop.abort();
+      resolve();
+    };
+    const start = (index: number) => {
+      started++;
+      void runOne(healthyCandidates[index]).catch(() => null).then(result => {
+        if (finished) return;
+        results.set(index, result);
+        if (result && 'items' in result) {
+          for (const entry of result.items) distinct.add(stemOf(entry.item));
+        }
+        if (distinct.size >= minCount || results.size === healthyCandidates.length) finish();
+        else if (index === 0) startBackups();
+      });
+    };
+    const startBackups = () => {
+      while (!finished && started < healthyCandidates.length) start(started);
+    };
+    const timer = setTimeout(startBackups, HEDGE_DELAY_MS);
+    if (signal.aborted) return finish();
+    signal.addEventListener('abort', finish, { once: true });
+    start(0);
+  });
+  opts.signal?.throwIfAborted();
 
-  // Hedge timer: if primary is slow (>20s), start backups in parallel so slow
-  // providers (e.g. NVIDIA/OpenRouter) do not block faster providers.
-  let backupPromise: Promise<RunOneResult[]> | null = null;
-
-  const hedgeTimer = setTimeout(() => {
-    backupPromise = Promise.all(
-      healthyCandidates.slice(1).map((c) => runOne(c).catch(() => null)),
-    );
-  }, HEDGE_DELAY_MS);
-
-  const primaryResult = await primaryPromise;
-  clearTimeout(hedgeTimer);
-
-  // Save requests/tokens: only call backup providers if the hedge already
-  // fired OR the primary failed/came back short of minCount. If primary
-  // succeeded with enough questions before the hedge timer, skip backups.
-  const primarySatisfied =
-    primaryResult && 'items' in primaryResult && primaryResult.items.length >= minCount;
-  const backupSettled: RunOneResult[] = backupPromise
-    ? await backupPromise
-    : primarySatisfied
-      ? []
-      : await Promise.all(
-          healthyCandidates.slice(1).map((c) => runOne(c).catch(() => null)),
-        );
-
-  // Merge results: primary first, then backups round-robin.
+  // Merge completed replies in arrival order.
   const allResults: Array<{
     items: Array<{ item: T; provider: AIProviderId; model: string }>;
     warnings: string[];
@@ -520,27 +434,16 @@ async function generateWithFailover<T>(
     }
   };
 
-  const primaryProvider = primary.id;
-  const primaryModel =
-    primary?.model ?? opts.settings.providers[primary.id]?.model ?? '';
-  registerResult(primaryResult, primaryProvider, primaryModel);
-
-  for (let i = 0; i < backupSettled.length; i++) {
-    const r = backupSettled[i];
-    const backupCandidate = healthyCandidates[1 + i];
-    const bProvider = backupCandidate?.id ?? 'gemini';
-    const bModel = backupCandidate?.model ?? '';
-    registerResult(r, bProvider, bModel);
+  for (const [index, result] of results) {
+    const candidate = healthyCandidates[index];
+    registerResult(result, candidate.id, candidate.model);
   }
 
   if (allResults.length === 0) {
     // Collect the last server error from any failed provider result so the UI
     // can show the exact API response when every provider fails.
     let lastServerError: ServerAIError | null = null;
-    if (primaryResult && !('items' in primaryResult)) {
-      lastServerError = primaryResult.error;
-    }
-    for (const r of backupSettled) {
+    for (const r of results.values()) {
       if (r && !('items' in r)) {
         lastServerError = r.error;
       }
@@ -645,18 +548,6 @@ async function planSyllabusParts(
   const fallback = splitSyllabusFallback(section.syllabus, parts);
   if (parts <= 1) return fallback;
 
-  // Syllabus splitting priority: Gemini → Groq → Cloudflare → OpenRouter →
-  // NVIDIA → Ollama → Custom. Cloudflare appears once; the caller's retry loop
-  // handles transient failures without a stale circuit-breaker re-blocking it.
-  const SYLLABUS_SPLIT_PRIORITY: AIProviderId[] = [
-    'gemini',
-    'groq',
-    'cloudflare',
-    'openrouter',
-    'nvidia',
-    'ollama',
-    'custom',
-  ];
   const healthy = candidates.filter(
     (c) =>
       !isClientCircuitBroken(
@@ -666,12 +557,7 @@ async function planSyllabusParts(
         c.override?.baseUrl ?? '',
       ),
   );
-  const orderedHealthy: ProviderCandidate[] = [];
-  for (const id of SYLLABUS_SPLIT_PRIORITY) {
-    const match = healthy.find((c) => c.id === id);
-    if (match) orderedHealthy.push(match);
-  }
-  for (const c of orderedHealthy) {
+  for (const c of healthy) {
     try {
       // Re-check circuit breaker before each attempt so a provider tripped
       // on an earlier pass (e.g. first Cloudflare attempt) is not retried.
@@ -897,7 +783,7 @@ async function generateForProvider(
           syllabusOverride: part,
           focusNote: part,
         });
-    await acquireCallSlot();
+    await acquireCallSlot(opts.signal);
     try {
       opts.onPrompt?.(candidate.id, candidate.model, prompt);
       const reply = await callServerAIRaw(
@@ -1005,7 +891,7 @@ async function generateForProvider(
       break;
     }
     const before = collected.length;
-    await acquireCallSlot();
+    await acquireCallSlot(opts.signal);
     try {
       opts.onPrompt?.(candidate.id, candidate.model, topUpPrompt);
       const reply = await callServerAIRaw(topUpPrompt, candidate.override, true, opts.signal);
@@ -1327,25 +1213,33 @@ function tripClientCircuit(
  */
 const MAX_CONCURRENT_CALLS = 3;
 let activeCalls = 0;
-let callQueue: Array<{ resolve: () => void }> = [];
+const callQueue = new Set<() => void>();
 
-function acquireCallSlot(): Promise<void> {
+function acquireCallSlot(signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   if (activeCalls < MAX_CONCURRENT_CALLS) {
-    activeCalls += 1;
+    activeCalls++;
     return Promise.resolve();
   }
-  return new Promise((resolve) => {
-    callQueue.push({ resolve });
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      callQueue.delete(grant);
+      reject(signal?.reason);
+    };
+    const grant = () => {
+      callQueue.delete(grant);
+      signal?.removeEventListener('abort', cancel);
+      activeCalls++;
+      resolve();
+    };
+    callQueue.add(grant);
+    signal?.addEventListener('abort', cancel, { once: true });
   });
 }
 
 function releaseCallSlot(): void {
-  activeCalls -= 1;
-  const next = callQueue.shift();
-  if (next) {
-    activeCalls += 1;
-    next.resolve();
-  }
+  activeCalls--;
+  callQueue.values().next().value?.();
 }
 
 /**
@@ -1477,7 +1371,7 @@ async function callServerAIRaw(
 ): Promise<{ text: string; provider: AIProviderId; model: string }> {
   const res = await fetch('/api/ai-complete', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: apiHeaders(),
     signal,
     body: JSON.stringify({
       prompt,
@@ -1513,20 +1407,14 @@ async function callServerAIRaw(
 
 export async function testAIConnection(
   settings: AIProviderSettings,
+  token = accessToken,
 ): Promise<string> {
   const activeCfg = settings.providers[settings.activeProvider];
+  const providerOverride = clientOverride(settings, settings.activeProvider) ?? envOverride(settings.activeProvider);
   const res = await fetch('/api/test-connection', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      providerOverride: {
-        provider: settings.activeProvider,
-        apiKey: activeCfg.apiKey.trim(),
-        model: activeCfg.model.trim(),
-        baseUrl: activeCfg.baseUrl.trim(),
-        useEnvKey: !activeCfg.apiKey.trim(),
-      },
-    }),
+    headers: apiHeaders(token),
+    body: JSON.stringify({ providerOverride }),
   });
   const rawText = await res.text().catch(() => '');
   let data: ProxyCompletionResponse = { ok: false };
@@ -1538,6 +1426,7 @@ export async function testAIConnection(
   if (!res.ok || !data.ok) {
     throw new Error(data.error || `Connection failed (${res.status})`);
   }
+  if (data.provider !== settings.activeProvider) throw new Error('Unexpected provider returned by server.');
   return `${data.provider ?? settings.activeProvider} (${data.model ?? activeCfg.model})`;
 }
 
@@ -1743,7 +1632,9 @@ export async function topUpTestQuestions(
   const warnings: string[] = [];
   let changed = false;
   const activityStore = new Map<AIProviderId, ProviderActivityEntry>();
-  const candidates = buildProviderCandidates(settings, options?.serverHealth);
+  const candidates = buildProviderCandidates(settings, options?.serverHealth).filter(
+    c => !test.allowedProviders?.length || test.allowedProviders.includes(c.id),
+  );
   const failoverOpts: FailoverGenOptions = {
     settings,
     serverHealth: options?.serverHealth,
@@ -1836,6 +1727,7 @@ export async function topUpTestQuestions(
           );
         }
       } catch (err) {
+        options?.signal?.throwIfAborted();
         warnings.push(
           `[${bpSection.name}] top-up round ${topUpRounds} failed: ${
             err instanceof Error ? err.message : 'unknown error'
@@ -2369,6 +2261,7 @@ export async function generateTestWithAI(
   const test: GeneratedTest = {
     id: `test-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     blueprintId: blueprint.id,
+    allowedProviders: allowed.length ? [...allowed] : undefined,
     title: customTitle.trim() || `${blueprint.name} — Mock`,
     timingMode: blueprint.timingMode,
     totalTimeMinutes,

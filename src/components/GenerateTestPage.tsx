@@ -17,6 +17,7 @@ import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AI_PROVIDER_META,
+  buildProviderCandidates,
   fetchServerAIHealth,
   generateTestWithAI,
   ServerAIErrorImpl,
@@ -82,20 +83,12 @@ export function GenerateTestPage({
   const [selectedProviders, setSelectedProviders] = useState<AIProviderId[]>([]);
   const abortRef = useRef<AbortController | null>(null);
 
-  const activeMeta = AI_PROVIDER_META[aiSettings.activeProvider];
-  const activeCfg = aiSettings.providers[aiSettings.activeProvider];
-  const clientReady =
-    (!activeMeta.needsKey &&
-      Boolean(activeCfg.baseUrl.trim()) &&
-      Boolean(activeCfg.model.trim())) ||
-    Boolean(activeCfg.apiKey.trim());
-
-  const isEngineReady = Boolean(serverHealth?.ready) || clientReady;
-  const activeLabel = serverHealth?.ready
-    ? `${serverHealth.providerLabel} · ${serverHealth.model} (Server .env)`
-    : clientReady
-      ? `${activeMeta.label} · ${activeCfg.model}`
-      : 'Not Configured';
+  const configured = buildProviderCandidates(aiSettings, serverHealth);
+  const firstProvider = configured.find(c => !selectedProviders.length || selectedProviders.includes(c.id));
+  const isEngineReady = configured.length > 0;
+  const activeLabel = firstProvider
+    ? `${AI_PROVIDER_META[firstProvider.id].label} \u00b7 ${firstProvider.model}${firstProvider.override?.useEnvKey ? ' (Server)' : ''}`
+    : 'No selected provider is configured';
 
   const totalQuestions = getBlueprintTotalQuestions(blueprint);
   const maxMarks = getBlueprintMaxMarks(blueprint);
@@ -109,9 +102,12 @@ export function GenerateTestPage({
   ) as AIProviderId[];
 
   const toggleProvider = (id: AIProviderId) => {
-    setSelectedProviders((prev) =>
-      prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id],
-    );
+    setSelectedProviders((prev) => {
+      const current = prev.length ? prev : availableProviders;
+      // Only the explicit Use All button should clear the restriction.
+      if (!current.includes(id)) return [...current, id];
+      return current.length === 1 ? current : current.filter(p => p !== id);
+    });
   };
 
   const handleRefresh = async () => {
@@ -275,23 +271,7 @@ export function GenerateTestPage({
                     One-time setup needed to activate AI generation
                   </p>
                   <p className="mt-1 text-amber-900">
-                    Add a free{' '}
-                    <code className="rounded bg-amber-100 px-1 py-0.5 font-mono">
-                      GEMINI_API_KEY
-                    </code>{' '}
-                    or{' '}
-                    <code className="rounded bg-amber-100 px-1 py-0.5 font-mono">
-                      GROQ_API_KEY
-                    </code>{' '}
-                    in your project&apos;s{' '}
-                    <code className="rounded bg-amber-100 px-1 py-0.5 font-mono">
-                      .env
-                    </code>{' '}
-                    file (copied from{' '}
-                    <code className="rounded bg-amber-100 px-1 py-0.5 font-mono">
-                      .env.example
-                    </code>
-                    ), so aspirants can generate tests in 1 click without any setup.
+                    {serverHealth?.accessError ?? 'Configure a provider in AI Settings or add a provider key to the server environment.'}
                   </p>
                 </div>
               </div>
@@ -321,7 +301,7 @@ export function GenerateTestPage({
                   }}
                 >
                   <Settings className="h-3.5 w-3.5" />
-                  Or Enter Free Key Here
+                  Open AI Settings
                 </Link>
               </div>
             </div>
@@ -516,6 +496,7 @@ export function GenerateTestPage({
                       key={id}
                       type="button"
                       disabled={isGenerating}
+                      aria-pressed={selected}
                       onClick={() => toggleProvider(id)}
                       className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
                         selected
@@ -646,7 +627,7 @@ export function GenerateTestPage({
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              disabled={isGenerating || !isEngineReady || totalQuestions === 0}
+              disabled={isGenerating || !firstProvider || totalQuestions === 0}
               onClick={() => void handleGenerate(false)}
               className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
             >
@@ -654,7 +635,7 @@ export function GenerateTestPage({
             </button>
             <button
               type="button"
-              disabled={isGenerating || !isEngineReady || totalQuestions === 0}
+              disabled={isGenerating || !firstProvider || totalQuestions === 0}
               onClick={() => void handleGenerate(true)}
               className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-5 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-blue-700 disabled:opacity-40"
             >

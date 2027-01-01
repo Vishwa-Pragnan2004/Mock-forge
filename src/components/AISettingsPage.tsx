@@ -7,7 +7,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { useState } from 'react';
-import { AI_PROVIDER_META, testAIConnection } from '../lib/aiClients';
+import { AI_PROVIDER_META, getAccessToken, setAccessToken, testAIConnection } from '../lib/aiClients';
 import type { AIProviderId, AIProviderSettings } from '../types/exam';
 
 interface AISettingsPageProps {
@@ -47,6 +47,7 @@ export function AISettingsPage({
   const [draft, setDraft] = useState<AIProviderSettings>(() =>
     structuredClone(settings),
   );
+  const [token, setToken] = useState(getAccessToken);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
@@ -102,7 +103,7 @@ export function AISettingsPage({
     setTesting(true);
     setTestResult(null);
     try {
-      const reply = await testAIConnection(draft);
+      const reply = await testAIConnection(draft, token);
       setTestResult({
         ok: true,
         message: `Connected successfully! Response: ${reply}`,
@@ -118,6 +119,7 @@ export function AISettingsPage({
   };
 
   const handleSave = () => {
+    setAccessToken(token);
     onSave(draft);
     onBack();
   };
@@ -145,12 +147,26 @@ export function AISettingsPage({
               Free AI Provider Settings
             </h1>
             <p className="text-xs text-slate-500">
-              Optional browser override—if your server .env already has a key, all tests generate automatically with zero setup here.
+              Keys and access tokens clear on reload. Save provider keys on the server for persistent use.
             </p>
           </div>
         </div>
 
         <div className="space-y-5 p-6">
+          <label className="block text-sm font-semibold text-slate-700">
+            Server access token
+            <input
+              className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2"
+              type="password"
+              autoComplete="off"
+              placeholder="Leave blank for a local server without a token"
+              value={token}
+              onChange={e => { setToken(e.target.value); setTestResult(null); }}
+            />
+            <span className="mt-1 block text-xs font-normal text-slate-500">
+              For remote access, enter the token configured by the server owner and save settings.
+            </span>
+          </label>
           {/* Provider Selector */}
           <div>
             <label className="mb-2 block text-xs font-semibold tracking-wider text-slate-500 uppercase">

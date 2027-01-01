@@ -31,15 +31,15 @@ Configure one or more providers via server `.env` (zero browser setup required) 
 | **Ollama (Local)** | `OLLAMA_ENABLED=true` | `qwen2.5:7b` |
 | **Custom OpenAI-Compatible** | `CUSTOM_AI_BASE_URL` / `CUSTOM_AI_MODEL` | — |
 
-### Client-side provider overrides (AI Settings)
+### Proxy access and provider selection
 
-When you set a provider in AI Settings:
+Direct loopback requests can use the API without a token during development. For Vercel, remote access or any reverse proxy, set `MOCKFORGE_ACCESS_TOKEN` to a long random secret in the server environment and use HTTPS. Enter the same token under **AI Settings > Server access token**, then save. API clients must send `Authorization: Bearer <token>` on every API request, including health checks. Only share this token with trusted users who should have access to the server's AI providers and custom endpoint settings.
 
-- **With an API key** — The request uses your key only; no server `.env` key or failover is involved.
-- **With `useEnvKey` enabled** — The server `.env` key for that provider is used; server-side failover stays enabled.
-- **Keyless `ollama` or `custom`** — The override is honored and routed to the local/custom endpoint; it no longer silently falls back to a server-configured provider.
+The default budget is 60 POST requests per minute per running instance, shared across connection tests and completions. Adjust `MOCKFORGE_REQUESTS_PER_MINUTE` for larger papers. Restarts reset the counter. For a quota across serverless instances, configure an additional shared limit at the gateway.
 
-The AI proxy honors the upstream `Retry-After` header for rate-limited responses, aborts in-flight fetches on client disconnect, and preserves structured error codes (e.g. deadline-exceeded is not retried) when reporting failures to the client.
+Browser-entered keys and the token are held in memory until reload. Legacy browser keys are removed from saved preferences when the app loads. Re-enter them in AI Settings or configure them on the server. Provider names, URLs and model preferences remain local. Keep credentials out of URLs.
+
+An active browser key or a configured keyless endpoint takes priority. Otherwise the server preference comes first. The client manages provider fallback within the selected set, including subsequent top-ups. Explicit requests and connection tests stay on the requested provider. Only unpinned completions in auto mode can switch providers on the server.
 
 ## Quick Start
 
@@ -84,7 +84,7 @@ The AI proxy honors the upstream `Retry-After` header for rate-limited responses
 
 The project includes `vercel.json` and `api/[...route].mjs` to serve the Vite SPA and handle `/api/health`, `/api/ai-complete`, and `/api/test-connection` as serverless routes (`maxDuration: 60`).
 
-Add your provider environment variables (e.g., `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_API_KEY`, `AI_PROVIDER`) in your Vercel project settings.
+Set `MOCKFORGE_ACCESS_TOKEN` and add your provider environment variables (e.g., `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_API_KEY`, `AI_PROVIDER`) in your Vercel project settings.
 
 ### Self-Hosted Node.js
 
