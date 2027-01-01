@@ -27,7 +27,7 @@ import { TestRunner } from './components/TestRunner';
 import {
   AI_PROVIDER_META,
   fetchServerAIHealth,
-  shuffle,
+  shufflePreservingPassages,
   topUpTestQuestions,
   type ServerAIHealth,
 } from './lib/aiClients';
@@ -531,25 +531,25 @@ export function App() {
         if (result.warnings.length > 0) {
           console.warn('Top-up warnings:', result.warnings);
         }
-        if (finalTest !== test) {
-          persistTests(
-            tests.map((t) => (t.id === finalTest.id ? finalTest : t)),
-          );
-        }
       }
 
-      // Shuffle questions within each section at test start so the order is
-      // always different from the previous attempt. Reshuffle testQuestionIds
-      // so the paper draws a random order from the question bank each time.
+      // Shuffle questions within each section at test start while keeping
+      // passage/caselet groups (sharing passageId) together. Derive the
+      // testQuestionIds order from the shuffled questions so both stay aligned.
       finalTest = {
         ...finalTest,
         sections: finalTest.sections.map((sec) => {
-          const shuffledQuestions = shuffle(sec.questions);
+          const shuffledQuestions = shufflePreservingPassages(sec.questions);
+          const selectedSet = sec.testQuestionIds
+            ? new Set(sec.testQuestionIds)
+            : null;
           return {
             ...sec,
             questions: shuffledQuestions,
-            testQuestionIds: sec.testQuestionIds
-              ? shuffle([...sec.testQuestionIds])
+            testQuestionIds: selectedSet
+              ? shuffledQuestions
+                  .filter((q) => selectedSet.has(q.id))
+                  .map((q) => q.id)
               : undefined,
           };
         }),

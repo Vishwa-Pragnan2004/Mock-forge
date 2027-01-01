@@ -733,6 +733,34 @@ export function shuffle<T>(list: T[]): T[] {
   return arr;
 }
 
+/**
+ * Shuffles questions while keeping passage/caselet groups (sharing the same
+ * non-empty `passageId`) contiguous and in their original internal order.
+ */
+export function shufflePreservingPassages<
+  T extends { passageId?: string | null },
+>(list: T[]): T[] {
+  const groups: T[][] = [];
+  const byPassage = new Map<string, T[]>();
+
+  for (const item of list) {
+    const pid = item.passageId?.trim();
+    if (pid) {
+      let group = byPassage.get(pid);
+      if (!group) {
+        group = [];
+        byPassage.set(pid, group);
+        groups.push(group);
+      }
+      group.push(item);
+    } else {
+      groups.push([item]);
+    }
+  }
+
+  return shuffle(groups).flat();
+}
+
 /** Providers that cannot handle large per-call batches (reasoning models burn
  * their token budget on thinking and return empty content). These must be
  * limited to small batches: max 2 easy questions, max 1 medium/hard question. */
@@ -1872,6 +1900,10 @@ export async function generateTestWithAI(
   const totalTarget = getBlueprintTotalQuestions(blueprint);
   let totalGenerated = 0;
   let enoughQuestionsFired = false;
+  let sectionsMeetingTarget = 0;
+  const sectionsNeedingQuestions = blueprint.sections.filter(
+    (s) => getSectionTotalQuestions(s) > 0
+  ).length;
   let usedProvider: AIProviderId =
     options?.serverHealth?.provider ?? settings.activeProvider;
   let usedModel =
@@ -2053,6 +2085,27 @@ export async function generateTestWithAI(
             sourceModel: e.model,
           }));
         if (batchOverflow.length > 0) {
+          const overflowPerProvider = new Map<
+            AIProviderId,
+            { model: string; count: number }
+          >();
+          for (const q of batchOverflow) {
+            if (!q.sourceProvider) continue;
+            const prev = overflowPerProvider.get(q.sourceProvider);
+            overflowPerProvider.set(q.sourceProvider, {
+              model: q.sourceModel ?? '',
+              count: (prev?.count ?? 0) + 1,
+            });
+          }
+          for (const [pid, info] of overflowPerProvider) {
+            creditQuestions(
+              options?.onActivity,
+              pid,
+              info.model,
+              info.count,
+              activityStore,
+            );
+          }
           collected = collected.concat(batchOverflow);
           totalGenerated += batchOverflow.length;
         }
@@ -2155,6 +2208,27 @@ export async function generateTestWithAI(
             sourceModel: e.model,
           }));
         if (topUpOverflow.length > 0) {
+          const overflowPerProvider = new Map<
+            AIProviderId,
+            { model: string; count: number }
+          >();
+          for (const q of topUpOverflow) {
+            if (!q.sourceProvider) continue;
+            const prev = overflowPerProvider.get(q.sourceProvider);
+            overflowPerProvider.set(q.sourceProvider, {
+              model: q.sourceModel ?? '',
+              count: (prev?.count ?? 0) + 1,
+            });
+          }
+          for (const [pid, info] of overflowPerProvider) {
+            creditQuestions(
+              options?.onActivity,
+              pid,
+              info.model,
+              info.count,
+              activityStore,
+            );
+          }
           collected = collected.concat(topUpOverflow);
           totalGenerated += topUpOverflow.length;
         }
@@ -2250,10 +2324,20 @@ export async function generateTestWithAI(
       stage: 'done',
     });
 
-    // Fire once when the total generated count reaches the blueprint target,
+    // Track per-section target completion so "enough questions" only fires
+    // when every section that needs questions has reached its target — not
+    // just when the global sum (including overflow) happens to cross it.
+    if (collected.length >= totalCount) {
+      sectionsMeetingTarget += 1;
+    }
+
+    // Fire once when every section that needs questions has met its target,
     // so the UI can offer a "proceed to next step" button without waiting for
     // overage/late answers to finish.
-    if (!enoughQuestionsFired && totalGenerated >= totalTarget) {
+    if (
+      !enoughQuestionsFired &&
+      sectionsMeetingTarget === sectionsNeedingQuestions
+    ) {
       enoughQuestionsFired = true;
       options?.onEnoughQuestions?.();
     }

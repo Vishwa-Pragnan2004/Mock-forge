@@ -68,7 +68,7 @@ export function GenerateTestPage({
   );
   const [verifyKeys, setVerifyKeys] = useState(aiSettings.verifyAnswers);
   const [isGenerating, setIsGenerating] = useState(false);
-  const [_refreshingHealth, setRefreshingHealth] = useState(false);
+  const [refreshingHealth, setRefreshingHealth] = useState(false);
   const [progress, setProgress] = useState<GenerationProgress | null>(null);
   const [activity, setActivity] = useState<GenerationActivity>([]);
   const [promptLog, setPromptLog] = useState<PromptLogEntry[]>([]);
@@ -300,12 +300,29 @@ export function GenerateTestPage({
                 <button
                   type="button"
                   onClick={() => void handleRefresh()}
-                  disabled={isGenerating}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-50 disabled:opacity-40`}
+                  disabled={refreshingHealth}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-50 disabled:opacity-40"
                 >
-                  <RefreshCw className="h-3.5 w-3.5" />
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${
+                      refreshingHealth ? 'animate-spin' : ''
+                    }`}
+                  />
                   Retry Health Check
                 </button>
+                <Link
+                  to="/settings"
+                  className={`inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-50 ${
+                    refreshingHealth ? 'pointer-events-none opacity-40' : ''
+                  }`}
+                  aria-disabled={refreshingHealth}
+                  onClick={(e) => {
+                    if (refreshingHealth) e.preventDefault();
+                  }}
+                >
+                  <Settings className="h-3.5 w-3.5" />
+                  Or Enter Free Key Here
+                </Link>
               </div>
             </div>
           )}
@@ -317,11 +334,12 @@ export function GenerateTestPage({
                 <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600" />
                 <div className="text-xs text-emerald-900">
                   <p className="text-sm font-bold">
-                    Enough questions generated — you can proceed to the next step
+                    Target reached for all sections — finishing up
                   </p>
                   <p className="mt-1 text-emerald-700 text-xs">
-                    Late answers from parallel providers will still be added to
-                    the question bank as additional questions.
+                    Your test is ready to open as soon as finalization completes.
+                    Extra questions from parallel providers are kept in the
+                    question bank.
                   </p>
                 </div>
               </div>
