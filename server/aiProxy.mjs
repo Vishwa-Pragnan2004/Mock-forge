@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -892,7 +893,7 @@ async function callWithEnvFallback(env, resolved, prompt, expectJson, signal, al
     const { text, model } = await callUpstreamAI(resolved, prompt, expectJson, signal, deadline);
     return { text, resolved: { ...resolved, model } };
   } catch (primaryErr) {
-    if (!allowFallback) throw primaryErr;
+    if (!allowFallback || signal?.aborted) throw primaryErr;
 
     const isAutoEnv =
       resolved.source === 'env' &&
@@ -903,6 +904,7 @@ async function callWithEnvFallback(env, resolved, prompt, expectJson, signal, al
     if (!isAutoEnv) throw primaryErr;
 
     for (const alt of resolved.configuredProviders) {
+      if (signal?.aborted) throw primaryErr;
       if (alt === resolved.provider) continue;
       const altConfig = buildEnvProviderConfig(env, alt, resolved.configuredProviders);
       try {
@@ -954,14 +956,37 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
+function isLocalRequest(req, env) {
+  if (env.VERCEL || req.headers.forwarded || req.headers['x-forwarded-for'] ||
+      req.headers['x-forwarded-host'] || req.headers['x-real-ip']) return false;
+  const host = req.headers.host || '';
+  const origin = req.headers.origin;
+  return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress) &&
+    /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host) &&
+    (!origin || origin === 'http://' + host || origin === 'https://' + host) &&
+    (!req.headers['sec-fetch-site'] || req.headers['sec-fetch-site'] === 'same-origin');
+}
+
 export function createAIMiddleware(rootDir = process.cwd()) {
+  // Single shared deployment credential, so share its budget across callers.
+  let windowStart = 0;
+  let requests = 0;
   return async function aiMiddleware(req, res, next) {
     const pathname = (req.url || '').split('?')[0];
-    if (!pathname.startsWith('/api/')) {
-      return next();
-    }
+    if (!pathname.startsWith('/api/')) return next();
 
     const env = loadEnvConfig(rootDir);
+    res.setHeader('Cache-Control', 'no-store');
+    const token = env.MOCKFORGE_ACCESS_TOKEN?.trim();
+    if (token) {
+      const expected = Buffer.from('Bearer ' + token);
+      const supplied = Buffer.from(req.headers.authorization || '');
+      if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+        return sendJson(res, 401, { ok: false, error: 'Enter the server access token in AI Settings.' });
+      }
+    } else if (!isLocalRequest(req, env)) {
+      return sendJson(res, 403, { ok: false, error: 'Configure MOCKFORGE_ACCESS_TOKEN on the server for remote access.' });
+    }
 
     if (req.method === 'GET' && pathname === '/api/health') {
       const resolved = resolveServerProvider(env, null);
@@ -989,21 +1014,29 @@ export function createAIMiddleware(rootDir = process.cwd()) {
     }
 
     if (req.method === 'POST' && (pathname === '/api/ai-complete' || pathname === '/api/test-connection')) {
+      const now = Date.now();
+      if (now - windowStart >= 60000) {
+        windowStart = now;
+        requests = 0;
+      }
+      const limit = Number(env.MOCKFORGE_REQUESTS_PER_MINUTE);
+      if (++requests > (Number.isSafeInteger(limit) && limit > 0 ? limit : 60)) {
+        const retryAfterMs = windowStart + 60000 - now;
+        res.setHeader('Retry-After', String(Math.ceil(retryAfterMs / 1000)));
+        return sendJson(res, 429, { ok: false, error: 'Server request limit reached. Try again shortly.',
+          code: 'RATE_LIMITED', retryable: true, retryAfterMs });
+      }
       try {
         const body = await readJsonBody(req);
-        const override = body.providerOverride || null;
-        // An explicit client API key is a full override (no server failover).
-        // useEnvKey / keyless providers use server .env for a specific provider,
-        // so server-side failover stays enabled for them.
-        const serverResolved = resolveServerProvider(env, null);
-        const hasExplicitKey = override && Boolean(override.apiKey?.trim());
-        const wantsEnvKey = override && Boolean(override.useEnvKey);
-        const isKeylessClientProvider =
-          override && (override.provider === 'ollama' || override.provider === 'custom');
-        const resolved = (hasExplicitKey || wantsEnvKey || isKeylessClientProvider)
-          ? resolveServerProvider(env, override)
-          : serverResolved;
-        const allowFallback = !hasExplicitKey && !isKeylessClientProvider;
+        const override = body?.providerOverride ?? null;
+        if (override !== null && (!Object.hasOwn(PROVIDER_LABELS, override.provider) ||
+            (override.provider !== 'custom' && override.provider !== 'ollama' &&
+             !override.useEnvKey && !override.apiKey?.trim()))) {
+          return sendJson(res, 400, { ok: false, error: 'Specify a valid provider and credentials.' });
+        }
+        const resolved = resolveServerProvider(env, override);
+        // Explicit provider selection and connection tests must stay pinned.
+        const allowFallback = override === null && pathname === '/api/ai-complete';
 
         const prompt =
           pathname === '/api/test-connection'

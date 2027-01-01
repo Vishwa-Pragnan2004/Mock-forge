@@ -109,6 +109,7 @@ export interface TestSectionData {
 }
 
 export interface GeneratedTest {
+  allowedProviders?: AIProviderId[];
   id: string;
   blueprintId: string;
   title: string;
