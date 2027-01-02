@@ -2,8 +2,8 @@ import {
   AlertTriangle,
   ArrowLeft,
   BookOpen,
+  ChartColumn,
   Compass,
-  GraduationCap,
   Layers,
   Settings,
 } from 'lucide-react';
@@ -17,6 +17,7 @@ import {
   useNavigate,
   useParams,
 } from 'react-router-dom';
+import { ProviderReport } from './components/ProviderReport';
 import { AISettingsPage } from './components/AISettingsPage';
 import { AnalyticsDashboard } from './components/AnalyticsDashboard';
 import { BlueprintBuilder } from './components/BlueprintBuilder';
@@ -110,31 +111,17 @@ function StudioShell({
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-xs">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <Link to="/" className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-600 text-white shadow-xs">
-              <GraduationCap className="h-5 w-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-base font-extrabold tracking-tight text-slate-900">
-                  MockForge
-                </span>
-                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-700 uppercase">
-                  Free AI CBT Studio
-                </span>
-              </div>
-              <p className="text-xs text-slate-500">
-                Design any exam pattern · Generate unlimited mocks · Analyze every mistake
-              </p>
-            </div>
+            <img src="/favicon.svg" alt="" width="40" height="40" />
+            <span className="text-xl font-extrabold tracking-tight">MockForge</span>
           </Link>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <nav className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1">
+          <div className="contents md:flex md:items-center md:gap-4">
+            <nav aria-label="Main" className="order-last flex w-full justify-between gap-1 md:order-none md:w-auto">
               <Link
                 to="/"
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                className={`inline-flex items-center gap-1.5 rounded-lg px-1.5 py-2 text-xs sm:px-3 sm:text-sm font-semibold transition ${
                   isLibraryActive
-                    ? 'bg-white text-slate-900 shadow-xs'
+                    ? 'bg-slate-900 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -143,27 +130,38 @@ function StudioShell({
               </Link>
               <Link
                 to="/custom-test"
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                className={`inline-flex items-center gap-1.5 rounded-lg px-1.5 py-2 text-xs sm:px-3 sm:text-sm font-semibold transition ${
                   isCustomTestActive
-                    ? 'bg-white text-blue-700 shadow-xs'
+                    ? 'bg-slate-900 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 <Layers className="h-3.5 w-3.5" />
                 Custom Test
               </Link>
+              <Link
+                to="/api-performance"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-1.5 py-2 text-xs sm:px-3 sm:text-sm font-semibold transition ${
+                  pathname === '/api-performance' ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ChartColumn className="h-3.5 w-3.5" />
+                API Report
+              </Link>
             </nav>
 
             <Link
               to="/settings"
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+              title={headerProviderLabel}
+              className={`inline-flex max-w-[46%] items-center gap-1.5 rounded-xl border px-3 py-2 text-xs lg:max-w-80 font-semibold transition ${
                 isSettingsActive
                   ? 'border-blue-600 bg-blue-50 text-blue-700'
                   : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
               }`}
             >
               <Settings className="h-3.5 w-3.5 text-slate-500" />
-              <span>{headerProviderLabel}</span>
+              <span className="lg:hidden">AI settings</span>
+              <span className="hidden truncate lg:inline">{headerProviderLabel}</span>
               <span
                 className={`h-2 w-2 rounded-full ${
                   engineReady ? 'bg-emerald-500' : 'bg-amber-400'
@@ -623,7 +621,7 @@ export function App() {
   const firstProvider = buildProviderCandidates(aiSettings, serverHealth)[0];
   const engineReady = Boolean(firstProvider);
   const headerProviderLabel = firstProvider
-    ? `AI Ready \u00b7 ${AI_PROVIDER_META[firstProvider.id].label}`
+    ? `Configured \u00b7 ${AI_PROVIDER_META[firstProvider.id].label}`
     : 'Setup Free AI';
 
   return (
@@ -667,65 +665,21 @@ export function App() {
               <Route
                 path="/"
                 element={
-                  <>
-                    {/* Quick Workflow Guide Strip */}
-                    <div className="mb-6 grid grid-cols-1 gap-3 rounded-2xl border border-blue-100 bg-gradient-to-r from-blue-50/90 to-indigo-50/70 p-4 sm:grid-cols-3">
-                      <div className="flex items-start gap-2.5">
-                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600 text-xs font-bold text-white">
-                          1
-                        </span>
-                        <div className="text-xs">
-                          <div className="font-bold text-slate-900">
-                            Pick or Design Pattern
-                          </div>
-                          <p className="text-slate-600">
-                            Set sections, timer mode, marking scheme, and syllabus.
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex items-start gap-2.5">
-                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600 text-xs font-bold text-white">
-                          2
-                        </span>
-                        <div className="text-xs">
-                          <div className="font-bold text-slate-900">
-                            One-Click AI Generation
-                          </div>
-                          <p className="text-slate-600">
-                            AI creates original exam-level questions and detailed solutions automatically.
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex items-start gap-2.5">
-                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600 text-xs font-bold text-white">
-                          3
-                        </span>
-                        <div className="text-xs">
-                          <div className="font-bold text-slate-900">
-                            Simulate &amp; Drill Weak Areas
-                          </div>
-                          <p className="text-slate-600">
-                            Take the CBT mock, inspect time-sinks, and re-drill missed topics.
-                          </p>
-                        </div>
-                      </div>
-                    </div>
-
-                    <TestLibrary
-                      tests={tests}
-                      attempts={attempts}
-                      onStartTest={handleStartTest}
-                      onDeleteTest={(id) => {
-                        persistTests(tests.filter((t) => t.id !== id));
-                        persistAttempts(attempts.filter((a) => a.testId !== id));
-                      }}
-                      onDeleteAttempt={(id) =>
-                        persistAttempts(attempts.filter((a) => a.id !== id))
-                      }
-                    />
-                  </>
+                  <TestLibrary
+                    tests={tests}
+                    attempts={attempts}
+                    onStartTest={handleStartTest}
+                    onDeleteTest={(id) => {
+                      persistTests(tests.filter((t) => t.id !== id));
+                      persistAttempts(attempts.filter((a) => a.testId !== id));
+                    }}
+                    onDeleteAttempt={(id) =>
+                      persistAttempts(attempts.filter((a) => a.id !== id))
+                    }
+                  />
                 }
               />
+              <Route path="/api-performance" element={<ProviderReport tests={tests} />} />
               <Route path="/library" element={<Navigate to="/" replace />} />
               <Route
                 path="/custom-test"

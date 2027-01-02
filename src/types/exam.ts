@@ -91,6 +91,7 @@ export interface TestQuestion {
   verified?: boolean;
   sourceProvider?: AIProviderId;
   sourceModel?: string;
+  generationFocus?: string;
 }
 
 export interface TestSectionData {
@@ -110,6 +111,7 @@ export interface TestSectionData {
 
 export interface GeneratedTest {
   allowedProviders?: AIProviderId[];
+  partial?: boolean;
   id: string;
   blueprintId: string;
   title: string;

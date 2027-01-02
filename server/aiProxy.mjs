@@ -314,6 +314,7 @@ export const UpstreamErrorCode = {
   RATE_LIMITED: 'RATE_LIMITED',
   MODEL_RETIRED: 'MODEL_RETIRED',
   UNSUPPORTED_PARAM: 'UNSUPPORTED_PARAM',
+  INVALID_OUTPUT: 'INVALID_OUTPUT',
   TIMEOUT: 'TIMEOUT',
   NETWORK: 'NETWORK',
   UNKNOWN: 'UNKNOWN',
@@ -341,18 +342,20 @@ export function classifyUpstreamError(status, message, headers) {
     return { code: UpstreamErrorCode.AUTH_ERROR, retryable: false };
   }
   // 429/503 Rate limited — honor the real Retry-After header when present.
-  if (status === 429 || status === 503 || /rate.?limit|high demand|overloaded/i.test(msg)) {
+  if (status === 429 || (status === 503 && headers?.get?.('retry-after')) || /rate.?limit|high demand|overloaded/i.test(msg)) {
     const headerRetryAfter =
       headers && typeof headers.get === 'function'
         ? headers.get('retry-after')
         : headers && (headers['retry-after'] || headers['Retry-After']);
-    const bodyRetryAfter = msg.match(/retry.?after.?(\d+)/i);
+    const bodyRetryAfter = msg.match(/(?:retry[ _-]?(?:after|in)|try again in)[:\s]*(\d+(?:\.\d+)?)\s*(milliseconds?|ms|seconds?|s|minutes?|min|m)?\b/i);
     const retryAfterRaw = headerRetryAfter ?? bodyRetryAfter?.[1];
     let retryAfterMs = undefined;
     if (retryAfterRaw != null) {
-      const seconds = parseInt(String(retryAfterRaw), 10);
+      const unit = headerRetryAfter == null ? bodyRetryAfter?.[2] : undefined;
+      const seconds = Number(retryAfterRaw);
       if (Number.isFinite(seconds)) {
-        retryAfterMs = seconds * 1000;
+        const multiplier = unit?.startsWith('millisecond') || unit === 'ms' ? 1 : unit?.startsWith('m') ? 60000 : 1000;
+        retryAfterMs = Math.ceil(seconds * multiplier);
       } else {
         retryAfterMs = Date.parse(String(retryAfterRaw)) - Date.now();
       }
@@ -363,7 +366,7 @@ export function classifyUpstreamError(status, message, headers) {
       }
     }
     return {
-      code: UpstreamErrorCode.RATE_LIMITED,
+      code: status === 503 ? UpstreamErrorCode.NETWORK : UpstreamErrorCode.RATE_LIMITED,
       retryable: true,
       retryAfterMs,
     };
@@ -379,11 +382,18 @@ export function classifyUpstreamError(status, message, headers) {
   if (/model\b.*\b(not found|retired|deprecated)\b/i.test(msg)) {
     return { code: UpstreamErrorCode.MODEL_RETIRED, retryable: false };
   }
+  // JSON mode may reject the generated text even though the request,
+  // provider credentials and model are valid. Never open a circuit for this.
+  if (status === 400 && /failed to generate json|failed_generation|json_validate_failed/i.test(msg)) {
+    return { code: UpstreamErrorCode.INVALID_OUTPUT, retryable: true };
+  }
   // 400 Bad request (unsupported param etc.) — message-based only; bare
   // status 400 is not enough to avoid misclassifying auth errors.
   if (/bad request|unsupported|invalid parameter|response_format/i.test(msg)) {
     return { code: UpstreamErrorCode.UNSUPPORTED_PARAM, retryable: false };
   }
+  if (status >= 500) return { code: UpstreamErrorCode.NETWORK, retryable: true };
+  if (status === 400) return { code: UpstreamErrorCode.UNSUPPORTED_PARAM, retryable: false };
   // Timeout / network — do NOT match bare "fetch" (appears in many
   // non-network messages); "fetch failed" is caught by NETWORK below.
   if (/timeout|timed out|deadline|ECONNREFUSED|ECONNRESET|ENOTFOUND/i.test(msg)) {
@@ -424,7 +434,7 @@ function isCircuitBroken(provider, model, apiKey) {
   const key = circuitKey(provider, model, apiKey);
   const entry = circuitBreaker.get(key);
   if (!entry) return false;
-  if (Date.now() > entry.cooldownUntilMs) {
+  if (Date.now() >= entry.cooldownUntilMs) {
     circuitBreaker.delete(key);
     return false;
   }
@@ -438,6 +448,9 @@ function tripCircuit(
   code,
   retryAfterMs,
 ) {
+  if (![UpstreamErrorCode.AUTH_ERROR, UpstreamErrorCode.NO_CREDITS,
+    UpstreamErrorCode.RATE_LIMITED, UpstreamErrorCode.MODEL_RETIRED,
+    UpstreamErrorCode.UNSUPPORTED_PARAM].includes(code)) return;
   const key = circuitKey(provider, model, apiKey);
   const entry = circuitBreaker.get(key) || { cooldownUntilMs: 0, failures: 0 };
   entry.failures += 1;
@@ -453,7 +466,7 @@ function tripCircuit(
     cooldownMs = 300000; // 5min — bad param won't fix itself
   }
 
-  entry.cooldownUntilMs = Date.now() + cooldownMs;
+  entry.cooldownUntilMs = Math.max(entry.cooldownUntilMs, Date.now() + cooldownMs);
   circuitBreaker.set(key, entry);
 }
 
@@ -470,6 +483,24 @@ function remainingDeadlineMs(deadline) {
   return deadline - Date.now();
 }
 
+// A quota can span every model on a provider account. Preserve its deadline
+// across concurrent batches and never retry the same account while it cools.
+async function checkCapacity(res, config) {
+  if (res.status !== 429 && res.status < 500) return;
+  // Some providers return the retry delay in the JSON error instead of a header.
+  const body = res.status === 429 && !res.headers.get('retry-after')
+    ? await res.json().catch(() => null) : null;
+  const message = body?.error?.message ?? body?.errors?.[0]?.message ?? '';
+  const classified = classifyUpstreamError(res.status, String(message), res.headers);
+  if (!res.bodyUsed) void res.body?.cancel().catch(() => {});
+  if (classified.code === UpstreamErrorCode.RATE_LIMITED) {
+    classified.retryAfterMs ??= 60000;
+    tripCircuit(config.provider, '*', config.apiKey, classified.code, classified.retryAfterMs);
+  }
+  throw Object.assign(new Error(config.providerLabel + (res.status === 429
+    ? ' request limit reached.' : ' temporarily unavailable.')), classified, { status: res.status });
+}
+
 async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
   if (!config.ready) {
     throw new Error(
@@ -478,16 +509,25 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
   }
   validateProviderKeyMismatch(config.provider, config.apiKey);
 
-  const maxAttempts = 3;
+  if (isCircuitBroken(config.provider, '*', config.apiKey)) {
+    const entry = circuitBreaker.get(circuitKey(config.provider, '*', config.apiKey));
+    throw Object.assign(new Error(config.providerLabel + ' is cooling down.'), {
+      code: UpstreamErrorCode.RATE_LIMITED, retryable: true,
+      retryAfterMs: Math.max(1, entry.cooldownUntilMs - Date.now()),
+    });
+  }
+  const maxAttempts = config.scheduled ? 1 : 3;
+  const slowProvider = config.provider === 'openrouter' || config.provider === 'nvidia';
+  const attemptLimit = config.scheduled && slowProvider ? 75000 : 45000;
   let lastErr = null;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     // Per-attempt timeout capped to remaining deadline budget. Creating it
     // inside the loop prevents an already-aborted signal from poisoning
-    // retries 2 and 3 after the first 45s timeout fires.
+    // retries 2 and 3 after the first timeout fires.
     const attemptTimeoutMs = deadline
-      ? Math.min(45000, Math.max(1000, remainingDeadlineMs(deadline)))
-      : 45000;
+      ? Math.min(attemptLimit, Math.max(1000, remainingDeadlineMs(deadline)))
+      : attemptLimit;
     const timeoutSignal = AbortSignal.timeout(attemptTimeoutMs);
     const fetchSignal = signal
       ? AbortSignal.any([timeoutSignal, signal])
@@ -529,6 +569,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             }),
           });
 
+          await checkCapacity(res, config);
           const data = await res.json().catch(() => ({}));
 
           if (!res.ok) {
@@ -615,19 +656,8 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
           body: JSON.stringify(body),
         });
 
+        await checkCapacity(res, config);
         const data = await res.json().catch(() => ({}));
-        if (res.status === 429 || res.status === 503) {
-          const err = new Error(
-            data?.errors?.[0]?.message || data?.error?.message || `Cloudflare Workers AI error (${res.status})`,
-          );
-          err.status = res.status;
-          // Only trip the circuit when no retries remain. Otherwise the outer
-          // attempt loop retries, and a tripped circuit would block attempt 2+.
-          if (attempt === maxAttempts - 1) {
-            tripCircuit('cloudflare', model, config.apiKey, UpstreamErrorCode.RATE_LIMITED);
-          }
-          throw err;
-        }
         if (!res.ok) {
           const cfMsg = data?.errors?.[0]?.message || data?.error?.message || '';
           const classified = classifyUpstreamError(res.status, cfMsg, res.headers);
@@ -740,6 +770,9 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
         } else if (expectJson && config.provider === 'nvidia') {
           useResponseFormat = nvidiaJsonCapable.get(model) !== false;
         }
+        // On a scheduled retry after an upstream JSON validation failure,
+        // keep the JSON instructions and let the application validate the text.
+        if (config.promptOnlyJson) useResponseFormat = false;
         if (useResponseFormat) {
           body.response_format = { type: 'json_object' };
         }
@@ -754,7 +787,17 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
           body: JSON.stringify(body),
         });
 
+        await checkCapacity(res, config);
         const data = await res.json().catch(() => ({}));
+
+        if (expectJson && res.status === 400 && (
+          data?.error?.code === 'json_validate_failed' || typeof data?.error?.failed_generation === 'string' ||
+          classifyUpstreamError(400, data?.error?.message).code === UpstreamErrorCode.INVALID_OUTPUT
+        )) {
+          throw Object.assign(new Error('The model returned invalid JSON.'), {
+            status: 400, code: UpstreamErrorCode.INVALID_OUTPUT, retryable: true,
+          });
+        }
 
         // NVIDIA: if 400 rejecting response_format, retry once without it.
         if (
@@ -774,6 +817,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
               headers,
               body: JSON.stringify(body),
             });
+            await checkCapacity(res2, config);
             const data2 = await res2.json().catch(() => ({}));
             if (!res2.ok) {
               const msg2 = data2?.error?.message || `${config.providerLabel} error (${res2.status})`;
@@ -794,19 +838,6 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
           }
         }
 
-        if (res.status === 429 || res.status === 503) {
-          const err = new Error(
-            data?.error?.message || `${config.providerLabel} error (${res.status})`,
-          );
-          err.status = res.status;
-          if (fallbackModels.length > 0) continue;
-          if (attempt < maxAttempts - 1) {
-            await sleep(1500 * (attempt + 1));
-            continue;
-          }
-          tripCircuit(config.provider, model, config.apiKey, UpstreamErrorCode.RATE_LIMITED);
-          throw err;
-        }
         if (!res.ok) {
           const msg = data?.error?.message || `${config.providerLabel} error (${res.status})`;
           const classified = classifyUpstreamError(res.status, msg, res.headers);
@@ -829,10 +860,6 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
             throw lastModelErr;
           }
           if (fallbackModels.length > 0) continue;
-          if (attempt < maxAttempts - 1) {
-            await sleep(1500 * (attempt + 1));
-            continue;
-          }
           tripCircuit(config.provider, model, config.apiKey, classified.code, classified.retryAfterMs);
           throw lastModelErr;
         }
@@ -844,7 +871,7 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
           throw lastModelErr;
         }
         recordCircuitSuccess(config.provider, model, config.apiKey);
-        if (config.provider === 'nvidia') nvidiaJsonCapable.set(model, true);
+        if (config.provider === 'nvidia' && useResponseFormat) nvidiaJsonCapable.set(model, true);
         return { text, model };
       }
       if (lastModelErr) {
@@ -876,9 +903,10 @@ async function callUpstreamAI(config, prompt, expectJson, signal, deadline) {
       }
       if (
         attempt < maxAttempts - 1 &&
-        classified.retryable
+        classified.retryable && !classified.retryAfterMs &&
+        classified.code !== UpstreamErrorCode.INVALID_OUTPUT && classified.code !== UpstreamErrorCode.RATE_LIMITED
       ) {
-        await sleep(1500 * (attempt + 1));
+        await sleep((750 + Math.random() * 500) * 2 ** attempt);
         continue;
       }
       throw lastErr;
@@ -1009,6 +1037,8 @@ export function createAIMiddleware(rootDir = process.cwd()) {
         providerLabel: resolved.providerLabel,
         model: resolved.model,
         configuredProviders: resolved.configuredProviders || [],
+        models: Object.fromEntries((resolved.configuredProviders || []).map(id =>
+          [id, buildEnvProviderConfig(env, id, resolved.configuredProviders).model])),
         envPresent,
       });
     }
@@ -1024,7 +1054,7 @@ export function createAIMiddleware(rootDir = process.cwd()) {
         const retryAfterMs = windowStart + 60000 - now;
         res.setHeader('Retry-After', String(Math.ceil(retryAfterMs / 1000)));
         return sendJson(res, 429, { ok: false, error: 'Server request limit reached. Try again shortly.',
-          code: 'RATE_LIMITED', retryable: true, retryAfterMs });
+          code: 'PROXY_LIMIT', retryable: true, retryAfterMs });
       }
       try {
         const body = await readJsonBody(req);
@@ -1035,6 +1065,8 @@ export function createAIMiddleware(rootDir = process.cwd()) {
           return sendJson(res, 400, { ok: false, error: 'Specify a valid provider and credentials.' });
         }
         const resolved = resolveServerProvider(env, override);
+        resolved.scheduled = Boolean(override && body.scheduled);
+        resolved.promptOnlyJson = resolved.scheduled && body.promptOnlyJson === true;
         // Explicit provider selection and connection tests must stay pinned.
         const allowFallback = override === null && pathname === '/api/ai-complete';
 
@@ -1094,10 +1126,12 @@ export function createAIMiddleware(rootDir = process.cwd()) {
           [UpstreamErrorCode.RATE_LIMITED]: 429,
           [UpstreamErrorCode.MODEL_RETIRED]: 404,
           [UpstreamErrorCode.UNSUPPORTED_PARAM]: 400,
+          [UpstreamErrorCode.INVALID_OUTPUT]: 502,
           [UpstreamErrorCode.TIMEOUT]: 504,
           [UpstreamErrorCode.NETWORK]: 503,
         };
         const status = statusMap[classified.code] ?? 500;
+        if (classified.retryAfterMs) res.setHeader('Retry-After', String(Math.ceil(classified.retryAfterMs / 1000)));
         return sendJson(res, status, {
           ok: false,
           error: err instanceof Error ? err.message : 'Server AI call failed',

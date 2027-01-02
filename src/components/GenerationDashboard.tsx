@@ -1,246 +1,126 @@
-import {
-  Activity,
-  AlertTriangle,
-  CheckCircle2,
-  Cpu,
-  Gauge,
-  Layers,
-  RefreshCw,
-  Server,
-  XCircle,
-} from 'lucide-react';
-import type { GenerationActivity } from '../lib/aiClients';
+import { Activity, Check, Clock3, Pause, Play, Save, Square, RotateCw } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import type { RunSnapshot } from '../lib/aiClients';
+import type { ProviderState } from '../lib/ai/scheduler';
 
-interface GenerationDashboardProps {
-  activity: GenerationActivity;
-  isGenerating: boolean;
-  totalTarget: number;
+const tone: Record<ProviderState, string> = {
+  Configured: 'bg-slate-100 text-slate-600',
+  Verified: 'bg-emerald-50 text-emerald-800',
+  Generating: 'bg-blue-50 text-blue-700',
+  Verifying: 'bg-indigo-50 text-indigo-700',
+  Retrying: 'bg-sky-50 text-sky-800',
+  Cooldown: 'bg-amber-50 text-amber-800',
+  Unavailable: 'bg-rose-50 text-rose-700',
+};
+const button = 'inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40';
+const seconds = (ms: number) => Math.max(0, Math.ceil(ms / 1000));
+function duration(ms: number) {
+  const n = seconds(ms);
+  return [Math.floor(n / 60), n % 60].map(v => String(v).padStart(2, '0')).join(':');
+}
+interface Props {
+  run: RunSnapshot;
+  title: string;
+  live: boolean;
+  paused: boolean;
+  saveStatus: string;
+  canResume: boolean;
+  onPause: () => void;
+  onResume: () => void;
+  onSave: () => void;
+  onStop: () => void;
+  onUse: () => void;
 }
 
-const STATUS_META: Record<
-  string,
-  { label: string; cls: string; dot: string }
-> = {
-  success: {
-    label: 'Responded',
-    cls: 'bg-emerald-100 text-emerald-700',
-    dot: 'bg-emerald-500',
-  },
-  failed: {
-    label: 'Failed',
-    cls: 'bg-rose-100 text-rose-700',
-    dot: 'bg-rose-500',
-  },
-  fallback: {
-    label: 'Fallback',
-    cls: 'bg-amber-100 text-amber-800',
-    dot: 'bg-amber-500',
-  },
-  pending: {
-    label: 'Pending',
-    cls: 'bg-slate-100 text-slate-600',
-    dot: 'bg-slate-400',
-  },
-};
-
-export function GenerationDashboard({
-  activity,
-  isGenerating,
-  totalTarget,
-}: GenerationDashboardProps) {
-  if (activity.length === 0) return null;
-
-  const totalProduced = activity.reduce((s, a) => s + a.questionsProduced, 0);
-  const totalCalls = activity.reduce((s, a) => s + a.calls, 0);
-  const totalFailures = activity.reduce((s, a) => s + a.failures, 0);
-  const responded = activity.filter((a) => a.questionsProduced > 0).length;
-  const failed = activity.filter(
-    (a) => a.status === 'failed' && a.questionsProduced === 0,
-  ).length;
-  const pending = activity.filter((a) => a.status === 'pending').length;
-  const successRate =
-    totalCalls > 0
-      ? Math.round(((totalCalls - totalFailures) / totalCalls) * 100)
-      : 0;
-  const coverage =
-    totalTarget > 0
-      ? Math.min(100, Math.round((totalProduced / totalTarget) * 100))
-      : 0;
-  const maxProduced = Math.max(1, ...activity.map((a) => a.questionsProduced));
-
-  const kpis = [
-    {
-      label: 'Questions',
-      value: `${totalProduced}/${totalTarget}`,
-      icon: Layers,
-      accent: 'text-blue-600',
-    },
-    {
-      label: 'Providers',
-      value: `${responded}/${activity.length}`,
-      icon: Server,
-      accent: 'text-indigo-600',
-    },
-    {
-      label: 'Success Rate',
-      value: `${successRate}%`,
-      icon: Gauge,
-      accent: 'text-emerald-600',
-    },
-    {
-      label: 'Failures',
-      value: String(totalFailures),
-      icon: AlertTriangle,
-      accent: totalFailures > 0 ? 'text-rose-600' : 'text-slate-400',
-    },
-  ];
-
+export function GenerationDashboard({ run, title, live, paused, saveStatus, canResume,
+  onPause, onResume, onSave, onStop, onUse }: Props) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!live) return;
+    const timer = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, [live]);
+  const count = run.sections.reduce((s, t) => s + t.count, 0);
+  const target = run.sections.reduce((s, t) => s + t.target, 0);
+  const pct = Math.min(100, Math.floor(100 * count / Math.max(1, target)));
+  const sum = (key: 'calls' | 'invalid' | 'failures' | 'duplicates') => run.rows.reduce((s, row) => s + row[key], 0);
+  const stage = live ? run.stage : paused ? 'Paused' : 'Stopped';
+  const retryAt = Math.min(...run.rows.filter(r => (r.state === 'Cooldown' || r.state === 'Retrying')).map(r => r.until));
   return (
-    <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:p-5">
-      {/* Header */}
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-        <span className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
-          <Activity className="h-4 w-4 text-blue-600" />
-          Generation Dashboard
-        </span>
-        <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-500">
-          <RefreshCw
-            className={`h-3 w-3 ${isGenerating ? 'animate-spin text-blue-600' : ''}`}
-          />
-          {isGenerating ? 'Live' : 'Finished'} · {totalCalls} calls
-        </span>
-      </div>
-
-      {/* KPI strip */}
-      <div className="mb-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-        {kpis.map((k) => (
-          <div
-            key={k.label}
-            className="rounded-xl border border-slate-100 bg-slate-50/60 p-3"
-          >
-            <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-slate-500 uppercase">
-              <k.icon className="h-3 w-3" />
-              {k.label}
-            </div>
-            <div className={`mt-1 font-mono text-lg font-bold ${k.accent}`}>
-              {k.value}
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* Overall coverage bar */}
-      <div className="mb-4">
-        <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-slate-500">
-          <span>Overall coverage</span>
-          <span className="font-mono">{coverage}%</span>
-        </div>
-        <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
-          <div
-            className="h-full rounded-full bg-gradient-to-r from-blue-500 to-indigo-600 transition-all duration-300"
-            style={{ width: `${Math.max(3, coverage)}%` }}
-          />
-        </div>
-      </div>
-
-      {/* Per-provider cards */}
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        {activity.map((a) => {
-          const sm = STATUS_META[a.status] ?? STATUS_META.pending;
-          const sharePct = Math.round((a.questionsProduced / maxProduced) * 100);
-          return (
-            <div
-              key={a.provider}
-              className="rounded-xl border border-slate-200 bg-white p-3"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className={`h-2 w-2 shrink-0 rounded-full ${sm.dot}`} />
-                  <span className="truncate text-xs font-bold text-slate-900">
-                    {a.label}
-                  </span>
-                </div>
-                <span
-                  className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${sm.cls}`}
-                >
-                  {sm.label}
-                </span>
-              </div>
-
-              <div className="mt-1 truncate font-mono text-[10px] text-slate-400">
-                {a.model || '—'}
-              </div>
-
-              {a.syllabus && (
-                <div className="mt-1 truncate text-[10px] text-slate-500">
-                  Syllabus: {a.syllabus}
-                </div>
-              )}
-
-              {a.questionTarget && (
-                <div className="mt-0.5 text-[10px] text-slate-500">
-                  Target: {a.questionTarget} Qs{' '}
-                  {a.questionTarget > 0 && (
-                    <span className="font-mono">
-                      ({Math.round((a.questionsProduced / a.questionTarget) * 100)}%)
-                    </span>
-                  )}
-                </div>
-              )}
-
-              {/* Contribution bar */}
-              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
-                <div
-                  className="h-full rounded-full bg-indigo-500 transition-all duration-300"
-                  style={{ width: `${sharePct}%` }}
-                />
-              </div>
-
-              <div className="mt-2 flex items-center justify-between font-mono text-[11px]">
-                <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
-                  <CheckCircle2 className="h-3 w-3" />
-                  {a.questionsProduced} Qs
-                </span>
-                <span className="flex items-center gap-2 text-slate-500">
-                  <span className="inline-flex items-center gap-0.5">
-                    <Cpu className="h-3 w-3" />
-                    {a.calls}
-                  </span>
-                  {a.failures > 0 && (
-                    <span className="inline-flex items-center gap-0.5 text-rose-600">
-                      <XCircle className="h-3 w-3" />
-                      {a.failures}
-                    </span>
-                  )}
-                </span>
-              </div>
-
-              {a.note && (
-                <div className="mt-1.5 line-clamp-2 rounded-md bg-rose-50 px-2 py-1 text-[10px] text-rose-600">
-                  {a.note}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Footer status line */}
-      <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
-        <span className="inline-flex items-center gap-1">
-          <span className="h-2 w-2 rounded-full bg-emerald-500" /> {responded}{' '}
-          responded
-        </span>
-        <span className="inline-flex items-center gap-1">
-          <span className="h-2 w-2 rounded-full bg-rose-500" /> {failed} failed
-        </span>
-        {pending > 0 && (
-          <span className="inline-flex items-center gap-1">
-            <span className="h-2 w-2 rounded-full bg-slate-400" /> {pending}{' '}
-            pending
+    <section aria-label="Generation dashboard" className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+      <div className="bg-slate-950 px-5 py-5 text-white sm:px-6">
+        <div className="flex items-center justify-between gap-3 text-xs">
+          <span className="flex items-center gap-2 font-semibold text-blue-200">
+            <Activity size={16} /> Generation dashboard
           </span>
-        )}
+          <span className="flex items-center gap-2 font-mono text-slate-300"><Clock3 size={14} />{duration(now - run.started)}</span>
+        </div>
+        <h2 className="mt-4 break-words text-lg font-bold">{title}</h2>
+        <div className="mb-2 mt-4 flex flex-wrap items-end justify-between gap-2">
+          <div className="flex items-baseline gap-2">
+            <strong className="text-3xl tabular-nums">{count}<span className="text-xl text-slate-400"> / {target}</span></strong>
+            <span className="text-xs text-slate-300">questions ready</span>
+          </div>
+          <span role="status" className="flex items-center gap-2 text-xs font-semibold text-blue-100">
+            <span className={live ? 'h-2 w-2 animate-pulse rounded-full bg-cyan-300' : 'h-2 w-2 rounded-full bg-amber-300'} />
+            {stage} {live && run.stage === 'Waiting' && Number.isFinite(retryAt) && ' / retry in ' + duration(retryAt - now)} &middot; {pct}%
+          </span>
+        </div>
+        <div role="progressbar" aria-label="Accepted questions" aria-valuenow={pct} className="h-2 overflow-hidden rounded-full bg-slate-700">
+          <div style={{ width: pct + '%' }} className="h-full rounded-full bg-gradient-to-r from-blue-500 to-cyan-300 transition-all" />
+        </div>
+        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {[[target - count, 'Pending'], [sum('duplicates'), 'Duplicates removed'], [sum('invalid'), 'Invalid items'], [sum('failures'), 'Failed calls']].map(([n, label]) =>
+            <div key={label} className="border-l border-slate-700 pl-3">
+              <div className="text-lg font-bold tabular-nums">{n}</div><div className="text-xs text-slate-300">{label}</div>
+            </div>)}
+        </div>
       </div>
-    </div>
+      <div className="px-4 py-4 sm:px-6">
+        <div className="mb-2 flex items-center justify-between">
+          <h3 className="text-sm font-bold">Provider activity</h3>
+          <span className="text-xs text-slate-500">{sum('calls')} requests this run</span>
+        </div>
+        <div className="hidden grid-cols-[1.6fr_1.4fr_.7fr_.8fr_.7fr] gap-2 py-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500 sm:grid">
+          <span>Provider</span><span>Status</span><span>Valid</span><span>Avg time</span><span>Calls</span>
+        </div>
+        {run.rows.map(r => {
+          const busy = r.state === 'Generating' || r.state === 'Verifying';
+          const status = !live && busy ? stage : r.state;
+          return <div key={r.provider} className="border-t border-slate-100 py-3">
+            <div className="grid grid-cols-3 items-center gap-2 text-xs tabular-nums sm:grid-cols-[1.6fr_1.4fr_.7fr_.8fr_.7fr]">
+              <div className="col-span-2 min-w-0 sm:col-span-1">
+                <div className="font-bold text-slate-900">{r.label}</div>
+                <div title={r.model} className="truncate text-[11px] text-slate-500">{r.model || 'Server model'}</div>
+              </div>
+              <span className={'w-fit rounded-md px-2 py-1 text-[11px] font-semibold ' + (!live && busy ? tone.Configured : tone[r.state])}>
+                {status} {live && (r.state === 'Cooldown' || r.state === 'Retrying') && duration(r.until - now)}
+                {live && r.started && duration(now - r.started)}
+              </span>
+              <span className="font-semibold">{r.produced}<span className="sm:hidden"> valid</span></span>
+              <span>{r.completed ? (r.elapsed / r.completed / 1000).toFixed(1) + 's' : '--'}<span className="sm:hidden"> avg</span></span>
+              <span>{r.calls}<span className="sm:hidden"> calls</span></span>
+            </div>
+            {(r.note || (live && r.task)) && <p className={'mt-1 break-words text-xs ' + (r.note ? 'text-amber-800' : 'text-blue-600')}>{r.note || r.task}</p>}
+          </div>;
+        })}
+        <div className="mt-1 grid gap-x-6 gap-y-2 rounded-xl bg-slate-50 p-3 sm:grid-cols-2">
+          {run.sections.map((s, i) => <div key={i} className="flex items-center justify-between gap-2 text-xs">
+            <span className="truncate">{s.name}</span>
+            <span className="flex items-center gap-1 font-semibold tabular-nums">{s.count === s.target && <Check size={14} className="text-emerald-600" />}{s.count}/{s.target}</span>
+          </div>)}
+        </div>
+        <div className="mt-4 flex flex-wrap gap-2">
+          {live ? <button className={button} onClick={onPause}><Pause size={14}/>Pause</button> :
+            <button className={button} disabled={!canResume} onClick={onResume}>{paused ? <Play size={14}/> : <RotateCw size={14}/>}{paused ? 'Resume' : 'Retry missing'}</button>}
+          <button className={button} disabled={!count} onClick={onSave}><Save size={14}/>Save progress</button>
+          {(live || paused) && <button className={button} onClick={onStop}><Square size={13}/>Stop</button>}
+          <button disabled={!count} onClick={onUse} className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-40 sm:ml-auto">
+            Use {count} {count === 1 ? 'question' : 'questions'}
+          </button>
+        </div>
+        <p className="mt-2 text-xs text-slate-500">{saveStatus || 'Completed batches save on this device. Pausing cancels in-flight calls.'}</p>
+      </div>
+    </section>
   );
 }

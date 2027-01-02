@@ -133,6 +133,7 @@ export function buildSectionPrompt(
     avoidStems?: string[];
     syllabusOverride?: string;
     focusNote?: string;
+    compact?: boolean;
   },
 ): string {
   const activeMix =
@@ -189,6 +190,30 @@ export function buildSectionPrompt(
     ? `\nEXAM BEING PREPARED FOR: ${blueprint.examGoal.trim()}\nTailor the difficulty, style, and syllabus emphasis to match this exam's real pattern.`
     : '';
 
+  // Each queue task asks for one type. A single-choice example on a
+  // numerical or multi-select task can produce a whole batch of the wrong type.
+  const example = JSON.stringify({
+    questions: activeMix.filter(m => m.count > 0).map(({ type }) => ({
+      type, topic: 'Topic name', difficulty: 'medium',
+      ...(section.passageSetCount > 0 ? { passageId: 'p1', passageTitle: 'Title', passageText: 'Full passage' } : {}),
+      prompt: 'Question text',
+      ...(type === 'numerical'
+        ? { numericalAnswer: 12.5, numericalTolerance: 0.01 }
+        : { options: ['First', 'Second', 'Third', 'Fourth'], correctOptions: type === 'multi_mcq' ? ['A', 'C'] : ['B'] }),
+      explanation: 'Brief solution with reasoning',
+    })),
+  });
+  if (batchInfo?.compact) {
+    return `Write original exam questions for ${blueprint.name}, section ${section.name}.
+- Total Questions to Output: ${totalQuestions}
+- Topics: ${syllabusLine}
+- Difficulty: ${section.difficultyMix.easy}% easy, ${section.difficultyMix.medium}% medium, ${section.difficultyMix.hard}% hard
+${mixLines}${passageLine}${examGoalLine}${notesLine}${pyqLine}${avoidLine}
+Check the answer. Use concise explanations, plain text math and valid JSON escaping.
+Return only one JSON object with exactly ${totalQuestions} entries in "questions". Example:
+${example}`;
+  }
+
   const topicWeightageLine = `\nTOPIC WEIGHTAGE INSTRUCTION:\nFollow the typical question blueprint for this exam. Certain topics historically or by exam rules carry specific weightage (more/fewer questions per topic). Distribute questions across syllabus topics according to their standard weightage in this exam pattern. Do not over-concentrate questions in any single topic unless the syllabus and exam pattern explicitly dictate it.`;
 
   return `You are an expert competitive exam paper setter for "${blueprint.name}".
@@ -207,107 +232,8 @@ QUALITY & FORMATTING RULES:
 3. CRITICAL JSON RULE: Output ONLY valid raw JSON (a JSON object with a "questions" array). Inside JSON strings, ALWAYS double-escape LaTeX backslashes (for example write "\\\\frac{1}{2}", "\\\\sqrt{x}", "\\\\text{m/s}").
 4. Every question must include a concise "topic" tag from the syllabus and a clear step-by-step "explanation".
 
-RETURN EXACTLY THIS JSON SHAPE:
-{
-  "sectionName": "${section.name}",
-  "questions": [
-    {
-      "type": "single_mcq",
-      "topic": "Topic Name",
-      "difficulty": "medium",
-      "positiveMarks": 4,
-      "negativeMarks": 1,
-      "passageId": null,
-      "passageTitle": null,
-      "passageText": null,
-      "prompt": "Question statement here...",
-      "options": [
-        { "id": "A", "text": "Option A" },
-        { "id": "B", "text": "Option B" },
-        { "id": "C", "text": "Option C" },
-        { "id": "D", "text": "Option D" }
-      ],
-      "correctOptions": ["B"],
-      "numericalAnswer": null,
-      "numericalTolerance": 0.01,
-      "explanation": "Step-by-step solution..."
-    }
-  ]
-}`;
-}
-
-/**
- * Simplified prompt for slackers (NVIDIA/OpenRouter). Shorter syllabus,
- * fewer formatting rules, easier questions — matched to smaller models that
- * struggle with complex JSON + LaTeX + large context.
- */
-export function buildSimplePrompt(
-  blueprintName: string,
-  sectionName: string,
-  questionMix: { count: number; type: string; positiveMarks: number; negativeMarks: number }[],
-  difficultyMix: { easy: number; medium: number; hard: number },
-  batchInfo?: { countOverride?: number; syllabusOverride?: string; focusNote?: string },
-): string {
-  const totalQuestions = batchInfo?.countOverride ?? questionMix.reduce((s, m) => s + m.count, 0);
-  const syllabusLine = batchInfo?.syllabusOverride?.trim() || '';
-  const focusLine = batchInfo?.focusNote?.trim()
-    ? '\nCOVER ONLY THIS SUB-AREA: ' + batchInfo.focusNote.trim()
-    : '';
-
-  const typeLines = questionMix
-    .filter((m) => m.count > 0)
-    .map((m) => {
-      const label =
-        m.type === 'single_mcq'
-          ? 'Single-Choice MCQ (4 options A-D, 1 correct)'
-          : m.type === 'multi_mcq'
-            ? 'Multi-Select MCQ (4 options A-D, 1 or more correct)'
-            : 'Numerical / TITA (no options, exact number answer)';
-      return '- "' + m.type + '" (' + label + '): ' + m.count + ' questions | +' + m.positiveMarks + ' / -' + m.negativeMarks;
-    })
-    .join('\n');
-
-  const jsonExample = JSON.stringify({
-    questions: [{
-      type: 'single_mcq',
-      topic: 'Topic Name',
-      difficulty: 'easy',
-      prompt: 'Question here?',
-      options: [
-        { id: 'A', text: '...' },
-        { id: 'B', text: '...' },
-        { id: 'C', text: '...' },
-        { id: 'D', text: '...' },
-      ],
-      correctOptions: ['A'],
-      numericalAnswer: null,
-      numericalTolerance: 0.01,
-      positiveMarks: 4,
-      negativeMarks: 1,
-      explanation: 'Brief explanation',
-    }],
-  }, null, 2);
-
-  return [
-    'You are an exam question setter for "' + blueprintName + '".',
-    'Generate ' + totalQuestions + ' simple, clear questions for the section "' + sectionName + '".' + focusLine,
-    '',
-    'SYLLABUS / TOPICS: ' + syllabusLine,
-    'DIFFICULTY: Easy ' + difficultyMix.easy + '%, Medium ' + difficultyMix.medium + '%, Hard ' + difficultyMix.hard + '%',
-    'QUESTION TYPES & MARKING:',
-    typeLines || '- single_mcq: ' + totalQuestions + ' questions',
-    '',
-    'RULES:',
-    '1. Each question must have: topic, difficulty, prompt, correct answer, and brief explanation.',
-    '2. Use simple, clear language. Avoid overly complex or tricky questions.',
-    '3. Output ONLY valid JSON with a "questions" array.',
-    '4. For MCQs, provide exactly 4 options (A-D) and mark the correct one(s).',
-    '5. For numerical questions, provide numericalAnswer and numericalTolerance.',
-    '',
-    'RETURN THIS JSON SHAPE:',
-    jsonExample,
-    '',
-  ].join('\n');
+RETURN ONLY A JSON OBJECT WITH EXACTLY ${totalQuestions} QUESTIONS. EXAMPLE SHAPE:
+${example}`;
 }
 
 export interface ParsedSectionResult {
@@ -800,7 +726,7 @@ export function parseAIQuestionsResponse(
         typeof rawNum === 'number'
           ? rawNum
           : Number(String(rawNum ?? '').replace(/[^0-9.\-eE]/g, ''));
-      if (!Number.isNaN(num) && String(rawNum ?? '').trim() !== '') {
+      if (Number.isFinite(num) && /[0-9]/.test(String(rawNum ?? ''))) {
         numericalAnswer = num;
       } else {
         warnings.push(`Q${idx + 1} (${type}): missing valid numericalAnswer.`);

@@ -8,7 +8,7 @@ MockForge is a full-featured Computer-Based Test (CBT) mock exam generator and p
 - **Multi-Provider Parallel AI Generation:** Query multiple configured AI providers concurrently (`gemini`, `groq`, `openrouter`, `nvidia`, `ollama`, `custom`), automatically split large syllabi across providers, deduplicate questions, and top up shortfalls.
 - **Optional Answer Verification Pass:** Independently re-solves generated questions in chunks to flag potential answer-key mismatches.
 - **Realistic CBT Test Runner:** Full exam interface with question palette, mark-for-review, built-in scientific calculator widget, configurable strict mode, KaTeX math rendering, and Markdown support.
-- **Question Browser & Remediation Drills:** Browse all generated questions (including overage pool) and generate targeted drill tests from weak topics.
+- **Question Browser & Remediation Drills:** Browse saved questions and generate targeted drill tests from weak topics.
 - **Analytics Dashboard:** Accuracy, time-per-question efficiency buckets, section/topic/provider breakdowns, and on-demand AI performance analysis cached per attempt.
 - **Zero-Database Persistence:** Blueprints, generated tests, attempts, and browser AI settings are stored locally in `localStorage`.
 
@@ -40,6 +40,32 @@ The default budget is 60 POST requests per minute per running instance, shared a
 Browser-entered keys and the token are held in memory until reload. Legacy browser keys are removed from saved preferences when the app loads. Re-enter them in AI Settings or configure them on the server. Provider names, URLs and model preferences remain local. Keep credentials out of URLs.
 
 An active browser key or a configured keyless endpoint takes priority. Otherwise the server preference comes first. The client manages provider fallback within the selected set, including subsequent top-ups. Explicit requests and connection tests stay on the requested provider. Only unpinned completions in auto mode can switch providers on the server.
+
+## Generating and recovering a paper
+
+The generation page lists configured providers. **Check connections** sends a test request to each configured provider outside cooldown. It is optional and uses provider quota. A successful check or generation marks the provider verified in this tab for five minutes. Provider verification means the endpoint responded. Answer-key verification is a separate, best-effort second pass.
+
+| Mode | How requests are scheduled |
+| --- | --- |
+| Smart Auto | Up to two providers at once. Adjust the next batch based on latency, failures and accepted questions. |
+| Fast | Up to three providers at once. Start a backup after eight seconds when another provider is idle. |
+| Quality | Up to four questions per request, followed by answer-key verification. |
+| Economy | One provider at a time, without speculative backups. |
+| Manual | Select at least one provider. Scheduling stays within the selection. |
+
+The queue divides work by section, question type and syllabus focus. Use semicolons, newlines or vertical bars to separate topics for larger sections. Failed and incomplete tasks keep their assigned focus and marking rules. The difficulty mix is included in prompts. The model's difficulty labels and topic coverage still need human review.
+
+The dashboard counts accepted questions toward the target. It shows current requests, elapsed times, discarded items, duplicates and per-section progress. Request counts include calls from the browser to the proxy. A provider can make additional model attempts inside one proxy request. The queue respects provider cooldowns and pauses all providers on a shared proxy limit. If no provider is available within 65 seconds, retry later using the saved work.
+
+Completed batches are saved in IndexedDB on this browser, one draft per blueprint. **Pause** cancels in-flight requests. **Stop** ends the run and keeps the draft. Reopen the same generation page to resume missing questions, change providers, save a shorter paper, or discard the draft. Editing the blueprint changes its revision, so resume before editing. Credentials are excluded from checkpoints. Browser-entered keys and access tokens must be re-entered after reload. A shorter paper uses the original timing for retained sections and skips automatic top-ups.
+
+## API Report
+
+Open **API Report** in the main navigation to compare providers or individual models. Rank by accepted questions per minute of request time, success rate, average response time, or questions accepted. The first two highlights require at least three measured calls and one accepted question. Expand a row to see why calls failed. A successful request produced at least one usable question. This measures generation performance, not the factual accuracy of answers.
+
+The report keeps the last 2,000 completed generation requests in IndexedDB on this browser. It stores provider and model names, timestamps, durations, item counts and outcome categories. No prompts, keys, exam titles or error text are recorded in this history. Cancelled calls, verification, connection checks and analysis are excluded. Shared proxy limits appear separately. Older papers contribute to the library totals when their questions have provider attribution. Clearing history leaves papers intact.
+
+**Retrying** means a temporary failure, duplicate-only batch or unusable response. Repeated transient failures stop that worker for the current run. **Cooldown** means the provider or the shared proxy reported a request limit. The scheduler follows the supplied delay, falling back to 60 seconds if there is none.
 
 ## Quick Start
 

@@ -13,7 +13,7 @@ import {
   Sparkles,
   Terminal,
 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AI_PROVIDER_META,
@@ -21,8 +21,8 @@ import {
   fetchServerAIHealth,
   generateTestWithAI,
   ServerAIErrorImpl,
-  type GenerationActivity,
-  type GenerationProgress,
+  type RunSnapshot,
+  testAIConnection,
   type PromptLogEntry,
   type ServerAIError,
   type ServerAIHealth,
@@ -38,6 +38,8 @@ import type {
   ExamBlueprint,
   GeneratedTest,
 } from '../types/exam';
+import { checkpoint, type Checkpoint } from '../lib/ai/checkpointStorage';
+import { modes, healthOf, isPermanent, remember, type GenerationMode } from '../lib/ai/scheduler';
 import { GenerationDashboard } from './GenerationDashboard';
 
 interface GenerateTestPageProps {
@@ -70,15 +72,23 @@ export function GenerateTestPage({
   const [verifyKeys, setVerifyKeys] = useState(aiSettings.verifyAnswers);
   const [isGenerating, setIsGenerating] = useState(false);
   const [refreshingHealth, setRefreshingHealth] = useState(false);
-  const [progress, setProgress] = useState<GenerationProgress | null>(null);
-  const [activity, setActivity] = useState<GenerationActivity>([]);
+  const [run, setRun] = useState<RunSnapshot>();
+  const [paused, setPaused] = useState(false);
+  const [mode, setMode] = useState<GenerationMode>('smart');
+  const [draft, setDraft] = useState<Checkpoint>();
+  const [saveStatus, setSaveStatus] = useState('');
+  const [restoring, setRestoring] = useState(true);
+  const [, refreshStatus] = useState(0);
+  const [checking, setChecking] = useState(false);
+  const destination = useRef(false);
+  const dashboard = useRef<HTMLDivElement>(null);
   const [promptLog, setPromptLog] = useState<PromptLogEntry[]>([]);
   const [showPrompt, setShowPrompt] = useState(false);
   const [showApiError, setShowApiError] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [apiError, setApiError] = useState<ServerAIError | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
-  const [enoughQuestions, setEnoughQuestions] = useState(false);
+
   // Which providers to use for QUESTION GENERATION. Empty = all configured.
   const [selectedProviders, setSelectedProviders] = useState<AIProviderId[]>([]);
   const abortRef = useRef<AbortController | null>(null);
@@ -93,13 +103,67 @@ export function GenerateTestPage({
   const totalQuestions = getBlueprintTotalQuestions(blueprint);
   const maxMarks = getBlueprintMaxMarks(blueprint);
 
-  // All providers from AI_PROVIDER_META are shown as UI options. Whether a
-  // provider actually has a valid key is validated at generation time
-  // (server .env via useEnvKey, or browser-entered API key). This way users
-  // can select any provider even if they haven't entered a key yet.
-  const availableProviders: AIProviderId[] = Object.keys(
-    AI_PROVIDER_META,
-  ) as AIProviderId[];
+  const expires = Math.min(...configured.map(c => healthOf(c)?.expires ?? Infinity));
+  useEffect(() => {
+    if (!Number.isFinite(expires)) return;
+    const timer = setTimeout(() => refreshStatus(n => n + 1), Math.max(1, expires - Date.now() + 5));
+    return () => clearTimeout(timer);
+  }, [expires]);
+
+  const availableProviders = configured.map(c => c.id);
+  const canGenerate = !!firstProvider && !checking && !restoring &&
+    (mode !== 'manual' || selectedProviders.length > 0);
+
+  useEffect(() => {
+    let current = true;
+    void checkpoint(blueprint).then(saved => {
+      if (!current || !saved) return;
+      setDraft(saved);
+      setTestTitle(saved.test.title);
+      setMode(saved.mode);
+      setVerifyKeys(saved.verify);
+      setSelectedProviders(saved.test.allowedProviders ?? []);
+      destination.current = saved.start;
+    }).catch(() => {
+      if (current) setSaveStatus('Browser storage is unavailable. Keep this page open.');
+    }).finally(() => { if (current) setRestoring(false); });
+    return () => { current = false; abortRef.current?.abort(); };
+  }, [blueprint]);
+
+  const persist = (value: Checkpoint) => {
+    setDraft(value);
+    setSaveStatus('Saving progress...');
+    void checkpoint(blueprint, value).then(() =>
+      setSaveStatus('Saved on this device at ' + new Date(value.saved).toLocaleTimeString())
+    ).catch(() => setSaveStatus('Could not save to browser storage. Keep this page open.'));
+  };
+
+  const finish = (test: GeneratedTest, start: boolean) => {
+    abortRef.current?.abort();
+    void checkpoint(blueprint, null).catch(() => {});
+    onTestReady(test, start);
+  };
+
+  const checkProviders = async () => {
+    setChecking(true);
+    try {
+      for (const c of configured) {
+        if (['Cooldown', 'Retrying'].includes(healthOf(c)?.state ?? '')) continue;
+        try {
+          await testAIConnection({ ...aiSettings, activeProvider: c.id }, undefined, c.override);
+          remember(c, 'Verified');
+        } catch (err) {
+          const error = err instanceof ServerAIErrorImpl ? err : undefined;
+          const limited = error?.status === 429;
+          const permanent = error && isPermanent(error);
+          const delay = error?.retryAfterMs ?? (limited ? 60000 : permanent ? 300000 : 1500);
+          remember(c, limited ? 'Cooldown' : permanent ? 'Unavailable' : 'Retrying', Date.now() + delay,
+            err instanceof Error ? err.message : 'Connection failed');
+          if (err instanceof ServerAIErrorImpl && err.code === 'PROXY_LIMIT') break;
+        }
+      }
+    } finally { setChecking(false); }
+  };
 
   const toggleProvider = (id: AIProviderId) => {
     setSelectedProviders((prev) => {
@@ -120,7 +184,10 @@ export function GenerateTestPage({
     }
   };
 
-  const handleGenerate = async (startImmediately: boolean) => {
+  const handleGenerate = async (startImmediately: boolean, resume = false) => {
+    if (abortRef.current || !canGenerate) return;
+    destination.current = startImmediately;
+    setPaused(false);
     const controller = new AbortController();
     abortRef.current = controller;
     setIsGenerating(true);
@@ -128,9 +195,11 @@ export function GenerateTestPage({
     setApiError(null);
     setShowApiError(false);
     setWarnings([]);
-    setEnoughQuestions(false);
-    setProgress(null);
-    setActivity([]);
+    setRun(undefined);
+    requestAnimationFrame(() => {
+      const header = document.querySelector('header')?.getBoundingClientRect().height ?? 0;
+      if (dashboard.current) window.scrollBy({ top: dashboard.current.getBoundingClientRect().top - header - 12 });
+    });
     setPromptLog([]);
 
     try {
@@ -145,18 +214,26 @@ export function GenerateTestPage({
         {
           serverHealth,
           signal: controller.signal,
-          onProgress: (p) => setProgress(p),
-          onActivity: (a) => setActivity(a),
+          mode,
+          retry: resume,
+          resume: resume ? draft?.test : undefined,
+          onSnapshot: setRun,
+          onCheckpoint: test => {
+            if (!controller.signal.aborted && test.sections.length)
+              persist({ test, start: startImmediately, mode, verify: verifyKeys, saved: Date.now() });
+          },
           onPrompt: (provider, model, prompt) =>
             setPromptLog((prev) => [...prev, { provider, model, prompt }]),
           allowedProviders:
             selectedProviders.length > 0 ? selectedProviders : undefined,
-          onEnoughQuestions: () => setEnoughQuestions(true),
+
         },
       );
+      if (controller.signal.aborted) return;
       setWarnings(result.warnings);
-      onTestReady(result.test, startImmediately);
+      if (result.complete) finish(result.test, startImmediately);
     } catch (err) {
+      if (controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : 'Could not generate mock test.';
       setError(msg);
       if (err instanceof ServerAIErrorImpl) {
@@ -182,14 +259,6 @@ export function GenerateTestPage({
     }
   };
 
-  const progressPct =
-    progress && progress.totalTarget > 0
-      ? Math.min(
-          100,
-          Math.round((progress.totalGenerated / progress.totalTarget) * 100),
-        )
-      : 0;
-
   return (
     <div className="mx-auto max-w-3xl space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -202,6 +271,28 @@ export function GenerateTestPage({
         </Link>
       </div>
 
+      <div ref={dashboard} className="scroll-mt-20 space-y-3">
+        {run && <GenerationDashboard run={run} title={testTitle} live={isGenerating} paused={paused}
+          saveStatus={saveStatus} canResume={canGenerate}
+          onPause={() => { setPaused(true); abortRef.current?.abort(); }}
+          onStop={() => { setPaused(false); abortRef.current?.abort(); }}
+          onResume={() => void handleGenerate(destination.current, true)}
+          onSave={() => draft && persist({ ...draft, saved: Date.now() })}
+          onUse={() => draft && finish({ ...draft.test, partial: true }, destination.current)} />}
+        {draft && !isGenerating && <div className="space-y-3 rounded-xl border border-blue-200 bg-blue-50 p-4 text-xs text-blue-950">
+          <p className="font-bold">Saved progress &middot; {draft.test.sections.reduce((n,s) => n + s.questions.length, 0)} of {totalQuestions} questions</p>
+          <p>Resume with the providers selected below, or save the available questions to your library.</p>
+          <div className="flex flex-wrap gap-4 font-bold">
+            {!run && <button disabled={!canGenerate} className="text-blue-700 disabled:opacity-40" onClick={() => void handleGenerate(destination.current, true)}>Resume generation</button>}
+            <button onClick={() => finish({ ...draft.test, partial: true }, false)}>Save available questions</button>
+            <button className="text-rose-700" onClick={() => {
+              if (!window.confirm('Discard the saved questions for this draft?')) return;
+              void checkpoint(blueprint, null).catch(() => setSaveStatus('Could not delete the saved draft.'));
+              setDraft(undefined); setRun(undefined); setError(null); setApiError(null); setWarnings([]); setSaveStatus('');
+            }}>Discard draft</button>
+          </div>
+        </div>}
+      </div>
       <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
         {/* Header */}
         <div className="flex items-center gap-3 border-b border-slate-200 px-6 py-5">
@@ -243,7 +334,7 @@ export function GenerateTestPage({
                 <CheckCircle2 className="h-5 w-5 text-emerald-600" />
                 <div>
                   <div className="text-xs font-bold text-emerald-900">
-                    AI Engine Ready
+                    AI providers configured
                   </div>
                   <div className="text-xs text-emerald-700">{activeLabel}</div>
                 </div>
@@ -307,25 +398,6 @@ export function GenerateTestPage({
             </div>
           )}
 
-          {/* Enough Questions Reached */}
-          {isGenerating && enoughQuestions && (
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3">
-              <div className="flex items-start gap-2.5">
-                <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600" />
-                <div className="text-xs text-emerald-900">
-                  <p className="text-sm font-bold">
-                    Target reached for all sections — finishing up
-                  </p>
-                  <p className="mt-1 text-emerald-700 text-xs">
-                    Your test is ready to open as soon as finalization completes.
-                    Extra questions from parallel providers are kept in the
-                    question bank.
-                  </p>
-                </div>
-              </div>
-            </div>
-          )}
-
           {/* Blueprint Breakdown */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -344,15 +416,8 @@ export function GenerateTestPage({
             </div>
 
             <div className="space-y-2">
-              {blueprint.sections.map((sec, idx) => {
+              {blueprint.sections.map((sec) => {
                 const secTarget = getSectionTotalQuestions(sec);
-                const isCurrent = isGenerating && progress?.sectionIndex === idx;
-                const isDone =
-                  isGenerating &&
-                  progress &&
-                  (progress.sectionIndex > idx ||
-                    (isCurrent && progress.stage === 'done'));
-
                 return (
                   <div
                     key={sec.id}
@@ -366,62 +431,13 @@ export function GenerateTestPage({
                     </div>
 
                     <div className="shrink-0 font-semibold">
-                      {isDone ? (
-                        <span className="inline-flex items-center gap-1 text-emerald-700">
-                          <CheckCircle2 className="h-4 w-4" /> Ready
-                        </span>
-                      ) : isCurrent && progress ? (
-                        <span className="inline-flex items-center gap-1.5 text-blue-600">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          {progress.stage === 'verifying'
-                            ? 'Verifying answers...'
-                            : `Batch ${progress.batchIndex + 1}/${progress.totalBatches}`}
-                        </span>
-                      ) : (
-                        <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-slate-600">
-                          {secTarget} Qs
-                        </span>
-                      )}
+                      {secTarget} Qs
                     </div>
                   </div>
                 );
               })}
             </div>
           </div>
-
-          {/* Live Progress Bar during generation */}
-          {isGenerating && progress && (
-            <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-4">
-              <div className="mb-2 flex items-center justify-between text-xs font-semibold text-blue-900">
-                <span>
-                  {progress.stage === 'verifying'
-                    ? `Checking answer keys for ${progress.sectionName}...`
-                    : `Generating ${progress.sectionName} (Batch ${progress.batchIndex + 1} of ${progress.totalBatches})...`}
-                </span>
-                <span className="font-mono">
-                  {progress.totalGenerated} / {progress.totalTarget} Qs (
-                  {progressPct}%)
-                </span>
-              </div>
-              <div className="h-2.5 w-full overflow-hidden rounded-full bg-blue-100">
-                <div
-                  className="h-full rounded-full bg-blue-600 transition-all duration-300"
-                  style={{ width: `${Math.max(5, progressPct)}%` }}
-                />
-              </div>
-            </div>
-          )}
-
-          {/* Live Provider Activity — advanced mini dashboard */}
-          {(isGenerating || activity.length > 0) && activity.length > 0 && (
-            <GenerationDashboard
-              activity={activity}
-              isGenerating={isGenerating}
-              totalTarget={
-                progress?.totalTarget ?? totalQuestions
-              }
-            />
-          )}
 
           {/* Prompt inspector — exact prompt sent to each provider */}
           {promptLog.length > 0 && (
@@ -464,71 +480,50 @@ export function GenerateTestPage({
             </div>
           )}
 
-          {/* Provider selection (question generation only) */}
-          {availableProviders.length > 1 && (
-            <div className="rounded-xl border border-slate-200 p-3.5">
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
-                  <Sparkles className="h-4 w-4 text-blue-600" />
-                  AI Providers for Question Generation
-                </span>
-                <button
-                  type="button"
-                  disabled={isGenerating}
-                  onClick={() => setSelectedProviders([])}
-                  className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 disabled:opacity-50"
-                >
-                  Use All (default)
+          <div className="space-y-2">
+            <h2 className="text-sm font-bold">Generation mode</h2>
+            <div className="flex flex-wrap gap-1.5">
+              {(Object.keys(modes) as GenerationMode[]).map(id => (
+                <button type="button" key={id} aria-pressed={mode === id} disabled={isGenerating}
+                  onClick={() => setMode(id)}
+                  className={`rounded-lg border px-3 py-2 text-xs font-semibold ${mode === id ? 'border-blue-600 bg-blue-50 text-blue-800' : 'border-slate-200 text-slate-600'}`}>
+                  {modes[id][0]}
                 </button>
-              </div>
-              <p className="mb-2.5 text-[11px] text-slate-500">
-                Choose which APIs generate questions. The syllabus is still
-                divided automatically across your selection.
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {availableProviders.map((id) => {
-                  const meta = AI_PROVIDER_META[id];
-                  const selected =
-                    selectedProviders.length === 0 ||
-                    selectedProviders.includes(id);
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      disabled={isGenerating}
-                      aria-pressed={selected}
-                      onClick={() => toggleProvider(id)}
-                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
-                        selected
-                          ? 'border-blue-600 bg-blue-50 text-blue-700 ring-1 ring-blue-600'
-                          : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50'
-                      }`}
-                    >
-                      <span
-                        className={`flex h-3.5 w-3.5 items-center justify-center rounded-full border ${
-                          selected
-                            ? 'border-blue-600 bg-blue-600 text-white'
-                            : 'border-slate-300'
-                        }`}
-                      >
-                        {selected && (
-                          <CheckCircle2 className="h-3 w-3" />
-                        )}
-                      </span>
-                      {meta.label}
-                    </button>
-                  );
-                })}
-              </div>
+              ))}
             </div>
-          )}
+            <p className="text-xs text-slate-500">{modes[mode][1]}</p>
+          </div>
+          {isEngineReady && <section className="rounded-xl border border-slate-200 p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <h2 className="font-bold">Providers</h2>
+              <button type="button" disabled={checking || isGenerating} onClick={() => void checkProviders()}
+                className="font-semibold text-blue-700 disabled:opacity-50">{checking ? 'Checking...' : 'Check connections'}</button>
+            </div>
+            {configured.map(c => {
+              const cached = healthOf(c);
+              const selected = selectedProviders.includes(c.id) || (!selectedProviders.length && mode !== 'manual');
+              return <div key={c.id} className="border-t border-slate-100 py-2">
+                <label className="flex items-center gap-2 text-xs">
+                  <input type="checkbox" disabled={isGenerating} checked={selected} onChange={() => {
+                    if (mode === 'manual' && !selectedProviders.length) setSelectedProviders([c.id]);
+                    else if (mode === 'manual' && selected && selectedProviders.length === 1) setSelectedProviders([]);
+                    else toggleProvider(c.id);
+                  }}/>
+                  <span className="font-semibold">{AI_PROVIDER_META[c.id].label}</span>
+                  <span className="min-w-0 flex-1 truncate text-slate-500">{c.model}</span>
+                  <span className={cached?.state === 'Verified' ? 'text-emerald-700' : cached ? 'text-amber-700' : 'text-slate-500'}>{cached?.state ?? 'Configured'}</span>
+                </label>
+                {cached?.note && <p className="mt-1 text-xs text-amber-800">{cached.note}</p>}
+              </div>;
+            })}
+            <p className="mt-1 text-[11px] text-slate-500">Checking connections uses one test request per provider. Recent results stay in this tab for five minutes.</p>
+          </section>}
 
-          {/* Optional Accuracy Verification Toggle */}
           <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 p-3 hover:bg-slate-50">
             <input
               type="checkbox"
-              disabled={isGenerating}
-              checked={verifyKeys}
+              disabled={isGenerating || mode === 'quality'}
+              checked={verifyKeys || mode === 'quality'}
               onChange={(e) => setVerifyKeys(e.target.checked)}
               className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600"
             />
@@ -624,10 +619,15 @@ export function GenerateTestPage({
             {isGenerating ? 'Stop Generation' : 'Cancel'}
           </button>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          {draft && !isGenerating ? (
+            <button onClick={() => void handleGenerate(destination.current, true)} disabled={!canGenerate}
+              className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white disabled:opacity-40">
+              Resume with selected providers
+            </button>
+          ) : <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              disabled={isGenerating || !firstProvider || totalQuestions === 0}
+              disabled={isGenerating || !canGenerate || !!draft || totalQuestions === 0}
               onClick={() => void handleGenerate(false)}
               className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
             >
@@ -635,7 +635,7 @@ export function GenerateTestPage({
             </button>
             <button
               type="button"
-              disabled={isGenerating || !firstProvider || totalQuestions === 0}
+              disabled={isGenerating || !canGenerate || !!draft || totalQuestions === 0}
               onClick={() => void handleGenerate(true)}
               className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-5 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-blue-700 disabled:opacity-40"
             >
@@ -651,7 +651,7 @@ export function GenerateTestPage({
                 </>
               )}
             </button>
-          </div>
+          </div>}
         </div>
       </div>
     </div>

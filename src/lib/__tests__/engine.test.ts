@@ -459,4 +459,103 @@ describe('generateTestWithAI enough-questions signal', () => {
     expect(filled.test.sections[0].questions).toHaveLength(1);
     expect(providers).toEqual(['groq', 'groq']);
   });
+
+  it('reassigns a limited provider and preserves the missing type and topic', async () => {
+    const settings = makeSettings();
+    settings.providers.gemini.model = 'quota-test';
+    settings.providers.groq.apiKey = 'backup';
+    const bp = fakeBlueprint([{ name: 'Physics', count: 2 }]);
+    const calls: string[] = [];
+    globalThis.fetch = vi.fn(async (_url, init) => {
+      const { prompt, providerOverride } = JSON.parse(String(init?.body));
+      calls.push(providerOverride.provider);
+      expect(prompt).toContain('topic');
+      expect(prompt).toContain('single_mcq');
+      if (calls.length === 1) return Response.json({
+        code: 'RATE_LIMITED', error: 'Quota', retryAfterMs: 120000,
+      }, { status: 429 });
+      return Response.json({ ok: true, text: JSON.stringify(serve(2)), provider: 'groq', model: 'm' });
+    });
+    const result = await generateTestWithAI(bp, settings, 'T');
+    expect(result.complete).toBe(true);
+    expect(calls).toEqual(['gemini', 'groq']);
+  });
+
+  it('checkpoints valid work, filters duplicates and resumes only the shortfall', async () => {
+    const settings = makeSettings();
+    settings.providers.gemini.model = 'recovery-test';
+    const bp = fakeBlueprint([{ name: 'Biology', count: 3 }]);
+    const controller = new AbortController();
+    const sample = serve(1).questions[0];
+    const save = vi.fn();
+    globalThis.fetch = vi.fn(async () => Response.json({ ok: true,
+      text: JSON.stringify({ questions: [sample, sample, { prompt: 'bad', options: [] }] }),
+      provider: 'gemini', model: 'm' }));
+    await expect(generateTestWithAI(bp, settings, 'T', {
+      signal: controller.signal,
+      onCheckpoint: test => { save(test); controller.abort(); },
+    })).rejects.toThrow();
+    const draft = save.mock.calls[0][0];
+    expect(draft.sections[0].questions).toHaveLength(1);
+    const prompts: string[] = [];
+    globalThis.fetch = vi.fn(async (_url, init) => {
+      prompts.push(JSON.parse(String(init?.body)).prompt);
+      return Response.json({ ok: true, text: JSON.stringify({
+        questions: serve(3).questions.slice(1),
+      }), provider: 'gemini', model: 'm' });
+    });
+    const result = await generateTestWithAI(bp, settings, 'T', { resume: draft });
+    expect(result.complete).toBe(true);
+    expect(result.test.id).toBe(draft.id);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('Total Questions to Output: 2');
+    expect(result.test.sections[0].questions).toHaveLength(3);
+  });
+
+  it('waits for a shared proxy cooldown without calling another provider', async () => {
+    vi.useFakeTimers();
+    try {
+      const settings = makeSettings();
+      settings.providers.gemini.model = 'shared-limit';
+      settings.providers.groq.apiKey = 'backup-limit';
+      const calls: number[] = [];
+      globalThis.fetch = vi.fn(async () => {
+        calls.push(Date.now());
+        return calls.length === 1
+          ? Response.json({ code: 'PROXY_LIMIT', retryAfterMs: 5000 }, { status: 429 })
+          : Response.json({ ok: true, text: JSON.stringify(serve(1)), model: 'm' });
+      });
+      const pending = generateTestWithAI(fakeBlueprint([{ name: 'Test', count: 1 }]), settings, 'T');
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(calls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await pending).complete).toBe(true);
+      expect(calls[1] - calls[0]).toBe(5000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('verifies keys in quality mode and skips extra work for intentionally short tests', async () => {
+    const settings = makeSettings();
+    const bp = fakeBlueprint([{ name: 'Quality', count: 1 }]);
+    const calls: string[] = [];
+    globalThis.fetch = vi.fn(async (_url, init) => {
+      const { prompt } = JSON.parse(String(init?.body));
+      calls.push(prompt);
+      const content = calls.length === 1 ? serve(1) : { answers: [{ index: 0, correctOptions: ['A'] }] };
+      return Response.json({ ok: true, text: JSON.stringify(content), provider: 'gemini', model: 'm' });
+    });
+    const { test } = await generateTestWithAI(bp, settings, 'T', { mode: 'quality' });
+    expect(test.sections[0].questions[0].verified).toBe(true);
+    bp.sections[0].questionMix[0].count = 3;
+    const shortened = await topUpTestQuestions({ ...test, partial: true }, bp, settings);
+    expect(shortened.test.sections[0].questions).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('rejects manual generation without an explicit provider', async () => {
+    await expect(generateTestWithAI(fakeBlueprint([{ name: 'Tests', count: 1 }]),
+      makeSettings(), 'T', { mode: 'manual' })).rejects.toThrow('Choose at least one');
+  });
 });
